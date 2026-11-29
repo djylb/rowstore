@@ -1,0 +1,794 @@
+// Package sqlite is the SQLite store backend, using a pure Go driver.
+// It is the only importer of the SQLite driver: DDL and statements are
+// generated from the engine's table description.
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/djylb/rowstore/schema"
+)
+
+// Config configures a backend.
+type Config struct {
+	// Path is the database file.
+	Path string
+	// LockName is the FS name of the lock; "" = Path + ".lock" (an FS
+	// rooted at the data directory takes relative names only).
+	LockName  string
+	ReadConns int // 0 = 4
+	// CheckCapture keeps TEMP triggers that record every changed key and
+	// fails a commit whose writes differ from them: a cascade the
+	// engine did not write shows up. Tests only.
+	CheckCapture bool
+}
+
+// File is the backend of the database file path, locked by the FS
+// name lockName ("" = path + ".lock"; an FS rooted at the data directory
+// takes a relative name).
+func File(path, lockName string) *Backend { return New(Config{Path: path, LockName: lockName}) }
+
+// Driver is the SQLite driver; dsn is
+// the database file.
+var Driver = schema.Driver{Name: "sqlite", Open: func(dsn string) (schema.Backend, error) { return File(dsn, ""), nil }}
+
+// Backend is one SQLite database.
+type Backend struct {
+	ctx   context.Context
+	lock  io.Closer
+	fs    schema.FS
+	d     *schema.Desc
+	wdb   *sql.DB
+	wc    *sql.Conn
+	rdb   *sql.DB
+	stmts map[string]*sql.Stmt
+	sql   []tableSQL
+	c     Config
+	mu    sync.Mutex
+}
+
+// New returns a backend for c; Open opens it.
+func New(c Config) *Backend {
+	if c.ReadConns <= 0 {
+		c.ReadConns = 4
+	}
+	if c.LockName == "" {
+		c.LockName = c.Path + ".lock"
+	}
+	return &Backend{c: c, stmts: map[string]*sql.Stmt{}}
+}
+
+var _ schema.Backend = (*Backend)(nil)
+
+func dsn(path string, read bool) string {
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode=WAL")
+	q.Add("_pragma", "synchronous=FULL")
+	q.Add("_pragma", "journal_size_limit=67108864")
+	q.Add("_pragma", "temp_store=MEMORY")
+	q.Add("_pragma", "trusted_schema=OFF")
+	q.Add("_pragma", "recursive_triggers=OFF")
+	if read {
+		q.Add("_pragma", "query_only=ON")
+		q.Add("_pragma", "busy_timeout=5000")
+	}
+	q.Add("_pragma", "foreign_keys=ON")
+	return "file:" + path + "?" + q.Encode()
+}
+
+// Result codes the backend classifies.
+const (
+	codeBusy       = 5
+	codeLocked     = 6
+	codeIOErr      = 10
+	codeFull       = 13
+	codeConstraint = 19
+	// codeIOErrShmSize is SQLITE_IOERR_SHMSIZE: growing the WAL index
+	// (-shm) failed. It is the first allocating write of a new WAL
+	// database, so a full disk shows up as this code, not SQLITE_FULL.
+	codeIOErrShmSize = codeIOErr | 19<<8
+)
+
+// classify wraps driver errors into the schema errors.
+func classify(err error) error {
+	if err == nil {
+		return nil
+	}
+	code := sqliteCode(err)
+	switch code & 0xff {
+	case codeConstraint:
+		return fmt.Errorf("%w: %w", schema.ErrConstraint, err)
+	case codeFull, codeIOErr:
+		if code == codeIOErrShmSize {
+			return fmt.Errorf("%w: cannot grow the -shm file (disk full?): %w", schema.ErrDisk, err)
+		}
+		return fmt.Errorf("%w: %w", schema.ErrDisk, err)
+	}
+	return err
+}
+
+// Open locks the file, checks it (version, quick_check) and creates the
+// tables of a new database.
+func (b *Backend) Open(ctx context.Context, fsys schema.FS, d *schema.Desc) (m schema.Meta, err error) {
+	// The driver is selected by build tags; on MIPS it is absent.
+	//goland:noinspection GoBoolExpressions
+	if !driverOK {
+		return m, errors.New("sqlite: driver unavailable on this platform")
+	}
+	if b.c.Path == "" {
+		return m, errors.New("sqlite: Path is required")
+	}
+	if fsys == nil {
+		return m, errors.New("sqlite: FS is required")
+	}
+	l, err := fsys.Lock(b.c.LockName)
+	if err != nil {
+		return m, fmt.Errorf("%w: %w", schema.ErrLocked, err)
+	}
+	b.lock, b.d, b.ctx, b.fs = l, d, context.WithoutCancel(ctx), fsys
+	defer func() {
+		if err != nil {
+			_ = b.Close()
+			err = fmt.Errorf("sqlite: open %s: %w", b.c.Path, classify(err))
+		}
+	}()
+	for i := range d.Tables {
+		b.sql = append(b.sql, tableStatements(d.T(uint16(i))))
+	}
+	if b.wdb, err = sql.Open("sqlite", dsn(b.c.Path, false)); err != nil {
+		return m, err
+	}
+	b.wdb.SetMaxOpenConns(1)
+	if b.wc, err = b.wdb.Conn(ctx); err != nil {
+		return m, err
+	}
+	var ver, qc string
+	if err = b.wc.QueryRowContext(ctx, `SELECT sqlite_version()`).Scan(&ver); err != nil {
+		return m, err
+	}
+	if !versionAtLeast(ver, 3, 35) {
+		return m, fmt.Errorf("sqlite: SQLite %s older than 3.35", ver)
+	}
+	if err = b.wc.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&qc); err != nil {
+		return m, err
+	}
+	if qc != "ok" {
+		return m, fmt.Errorf("sqlite: quick_check: %s", qc)
+	}
+	var n int
+	if err = b.wc.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='meta'`).Scan(&n); err != nil {
+		return m, err
+	}
+	if n == 0 {
+		if err = b.create(ctx); err != nil {
+			return m, err
+		}
+	} else {
+		var schemaN int
+		var epoch, lsn int64
+		qerr := b.wc.QueryRowContext(ctx, `SELECT schema, cluster_epoch, lsn FROM meta WHERE id=1`).Scan(&schemaN, &epoch, &lsn)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return m, qerr
+		}
+		m = schema.Meta{Schema: schemaN, Epoch: uint64(epoch), LSN: uint64(lsn)} // uint64 bit pattern
+	}
+	if b.c.CheckCapture && (m.Schema == 0 || m.Schema == d.Schema) {
+		if err = b.capture(ctx); err != nil {
+			return m, err
+		}
+	}
+	if b.rdb, err = sql.Open("sqlite", dsn(b.c.Path, true)); err != nil {
+		return m, err
+	}
+	b.rdb.SetMaxOpenConns(b.c.ReadConns)
+	return m, nil
+}
+
+func versionAtLeast(v string, major, minor int) bool {
+	var a, c int
+	if _, err := fmt.Sscanf(v, "%d.%d", &a, &c); err != nil {
+		return false
+	}
+	return a > major || a == major && c >= minor
+}
+
+func (b *Backend) create(ctx context.Context) error {
+	tx, err := b.wc.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range ddl(b.d) {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("sqlite: %s: %w", q, err)
+		}
+	}
+	return tx.Commit()
+}
+
+// Close checkpoints the WAL, closes the database and unlocks.
+func (b *Backend) Close() error {
+	var err error
+	b.mu.Lock()
+	for _, st := range b.stmts {
+		err = errors.Join(err, st.Close())
+	}
+	clear(b.stmts)
+	b.mu.Unlock()
+	if b.rdb != nil {
+		err = errors.Join(err, b.rdb.Close())
+		b.rdb = nil
+	}
+	if b.wc != nil {
+		_, _ = b.wc.ExecContext(b.ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+		err = errors.Join(err, b.wc.Close())
+		b.wc = nil
+	}
+	if b.wdb != nil {
+		err = errors.Join(err, b.wdb.Close())
+		b.wdb = nil
+	}
+	if b.lock != nil {
+		err = errors.Join(err, b.lock.Close())
+		b.lock = nil
+	}
+	return err
+}
+
+// stmt returns the prepared write-connection statement of q.
+func (b *Backend) stmt(ctx context.Context, q string) (*sql.Stmt, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if st, ok := b.stmts[q]; ok {
+		return st, nil
+	}
+	st, err := b.wc.PrepareContext(ctx, q) //nolint:sqlclosecheck // cached for the life of the backend; Close closes every cached statement
+	if err != nil {
+		return nil, err
+	}
+	b.stmts[q] = st
+	return st, nil
+}
+
+// queryer is a write connection statement source or a read transaction.
+type queryer interface {
+	query(q string, args ...any) (*sql.Rows, error)
+	exec(q string, args ...any) (sql.Result, error)
+}
+
+type rtx struct {
+	b *Backend
+	q queryer
+}
+
+func (r *rtx) table(t uint16) (*schema.Table, error) {
+	if int(t) >= len(r.b.d.Tables) {
+		return nil, fmt.Errorf("sqlite: table %d", t)
+	}
+	return r.b.d.T(t), nil
+}
+
+func (r *rtx) scan(t *schema.Table, rows *sql.Rows) ([]any, error) {
+	vals := make([]any, len(t.Cols))
+	ptrs := make([]any, len(vals))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	if err := rows.Scan(ptrs...); err != nil {
+		return nil, err
+	}
+	for i, c := range t.Cols {
+		v, err := schema.Conform(c, vals[i])
+		if err != nil {
+			return nil, fmt.Errorf("sqlite: %s.%s: %w", t.Name, c.Name, err)
+		}
+		vals[i] = v
+	}
+	return vals, nil
+}
+
+func (r *rtx) Get(t uint16, pk []any) ([]any, error) {
+	tb, err := r.table(t)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.q.query(r.b.sql[t].get, pk...)
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		return nil, classify(rows.Err())
+	}
+	return r.scan(tb, rows)
+}
+
+func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn func([]any) bool) error {
+	tb, err := r.table(t)
+	if err != nil {
+		return err
+	}
+	cols := tb.IndexCols(idx)
+	if int(idx) > len(tb.Index) || len(lo) > len(cols) || len(hi) > len(cols) {
+		return fmt.Errorf("sqlite: %s: index %d bounds", tb.Name, idx)
+	}
+	eq := 0
+	for eq < min(len(lo), len(hi)) && schema.Compare(lo[eq], hi[eq]) == 0 {
+		eq++
+	}
+	args := make([]any, 0, len(lo)+len(hi)+1)
+	args = append(args, lo[:eq]...)
+	if len(lo) > eq {
+		args = append(args, lo[eq:]...)
+	}
+	if len(hi) > eq {
+		args = append(args, hi[eq:]...)
+	}
+	if limit <= 0 {
+		limit = -1
+	}
+	args = append(args, int64(limit))
+	rows, err := r.q.query(rangeSQL(tb, idx, eq, len(lo), len(hi), desc), args...)
+	if err != nil {
+		return classify(err)
+	}
+	defer func() { _ = rows.Close() }()
+	if _, ok := r.q.(writeQ); ok {
+		// fn may read or write on the one write connection: collect first.
+		var all [][]any
+		for rows.Next() {
+			row, err := r.scan(tb, rows)
+			if err != nil {
+				return err
+			}
+			all = append(all, row)
+		}
+		if err := rows.Close(); err != nil {
+			return classify(err)
+		}
+		for _, row := range all {
+			if !fn(row) {
+				break
+			}
+		}
+		return nil
+	}
+	for rows.Next() {
+		row, err := r.scan(tb, rows)
+		if err != nil {
+			return err
+		}
+		if !fn(row) {
+			break
+		}
+	}
+	return classify(rows.Err())
+}
+
+// readQ runs statements in one read transaction of the pool.
+type readQ struct {
+	ctx context.Context
+	tx  *sql.Tx
+}
+
+func (q readQ) query(s string, args ...any) (*sql.Rows, error) {
+	return q.tx.QueryContext(q.ctx, s, args...)
+}
+func (q readQ) exec(s string, args ...any) (sql.Result, error) {
+	return q.tx.ExecContext(q.ctx, s, args...)
+}
+
+// Read runs fn in one read transaction (a WAL snapshot).
+func (b *Backend) Read(ctx context.Context, fn func(schema.RTx) error) error {
+	tx, err := b.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return classify(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	return fn(&rtx{b: b, q: readQ{ctx, tx}})
+}
+
+// Load reads tables in one read transaction.
+func (b *Backend) Load(ctx context.Context, tables []uint16, fn func(uint16, []any) error) error {
+	return b.Read(ctx, func(r schema.RTx) error { return schema.LoadTables(r, tables, fn) })
+}
+
+// writeQ runs prepared statements on the write connection inside the
+// BEGIN IMMEDIATE transaction.
+type writeQ struct {
+	ctx context.Context
+	b   *Backend
+}
+
+func (q writeQ) query(s string, args ...any) (*sql.Rows, error) {
+	st, err := q.b.stmt(q.ctx, s) //nolint:sqlclosecheck // cached statement, closed with the backend
+	if err != nil {
+		return nil, err
+	}
+	return st.QueryContext(q.ctx, args...)
+}
+
+func (q writeQ) exec(s string, args ...any) (sql.Result, error) {
+	st, err := q.b.stmt(q.ctx, s) //nolint:sqlclosecheck // cached statement, closed with the backend
+	if err != nil {
+		return nil, err
+	}
+	return st.ExecContext(q.ctx, args...)
+}
+
+type wtx struct {
+	rtx
+	ctx  context.Context
+	keys map[capKey]struct{}
+	done bool
+}
+
+// Begin starts BEGIN IMMEDIATE on the write connection.
+func (b *Backend) Begin(ctx context.Context) (schema.WTx, error) {
+	if _, err := b.wc.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		if ctx.Err() != nil {
+			// a BEGIN that ran while ctx ended must not stay open (with a
+			// live ctx the error is the BEGIN's own: nothing began)
+			_, _ = b.wc.ExecContext(b.ctx, `ROLLBACK`)
+		}
+		return nil, classify(err)
+	}
+	w := &wtx{b: b, q: writeQ{ctx, b}, ctx: ctx}
+	if b.c.CheckCapture {
+		w.keys = map[capKey]struct{}{}
+	}
+	return w, nil
+}
+
+func (w *wtx) Put(t uint16, row []any) error {
+	tb, err := w.table(t)
+	if err != nil {
+		return err
+	}
+	if err := tb.Check(row); err != nil {
+		return err
+	}
+	if _, err := w.q.exec(w.b.sql[t].put, row...); err != nil {
+		return fmt.Errorf("sqlite: put %s: %w", tb.Name, classify(err))
+	}
+	w.note(t, tb.Key(row))
+	return nil
+}
+
+func (w *wtx) Delete(t uint16, pk []any) error {
+	tb, err := w.table(t)
+	if err != nil {
+		return err
+	}
+	res, err := w.q.exec(w.b.sql[t].del, pk...)
+	if err != nil {
+		return fmt.Errorf("sqlite: delete %s: %w", tb.Name, classify(err))
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		w.note(t, pk)
+	}
+	return nil
+}
+
+func (w *wtx) Commit() error {
+	if w.done {
+		return errors.New("sqlite: transaction finished")
+	}
+	if w.keys != nil {
+		if err := w.checkCapture(); err != nil {
+			w.Rollback()
+			return err
+		}
+	}
+	w.done = true
+	// COMMIT and ROLLBACK run on the backend's context, never the
+	// caller's: a cancelled caller must not leave the
+	// one write connection inside a transaction.
+	_, err := w.b.wc.ExecContext(w.b.ctx, `COMMIT`)
+	if err == nil {
+		return nil
+	}
+	code := sqliteCode(err) & 0xff
+	err = classify(err)
+	// Whatever COMMIT left (SQLite keeps the transaction open after
+	// BUSY, may or may not after FULL or IOERR), the connection must be
+	// out of it; "no transaction is active" is fine.
+	_, _ = w.b.wc.ExecContext(w.b.ctx, `ROLLBACK`)
+	switch code {
+	case codeConstraint, codeBusy, codeLocked, codeFull:
+		// the commit record was not written: rolled back
+		if !errors.Is(err, schema.ErrNotCommitted) {
+			err = fmt.Errorf("%w: %w", schema.ErrNotCommitted, err)
+		}
+	}
+	return err
+}
+
+func (w *wtx) Rollback() {
+	if w.done {
+		return
+	}
+	w.done = true
+	_, _ = w.b.wc.ExecContext(w.b.ctx, `ROLLBACK`)
+}
+
+// Drop drops every table in one transaction, shrinks the file and
+// closes the backend: the next Open creates a new store in the same file.
+func (b *Backend) Drop() (err error) {
+	if b.wc == nil {
+		return errors.New("sqlite: drop of a closed backend")
+	}
+	defer func() {
+		if closeErr := b.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	tx, err := b.Begin(b.ctx)
+	if err != nil {
+		return err
+	}
+	w := tx.(*wtx)
+	defer w.Rollback()
+	for i := range slices.Backward(b.d.Tables) {
+		if _, err := w.q.exec("DROP TABLE IF EXISTS " + b.d.T(uint16(i)).Name); err != nil {
+			return classify(err)
+		}
+	}
+	if err := w.Commit(); err != nil {
+		return err
+	}
+	_, verr := b.wc.ExecContext(b.ctx, `VACUUM`)
+	return classify(verr)
+}
+
+// Export writes the image of one read transaction (replaces VACUUM INTO).
+func (b *Backend) Export(ctx context.Context, w io.Writer) (schema.Meta, error) {
+	return schema.ExportImage(ctx, w, b.Read, func() *schema.Desc { return b.d })
+}
+
+// Import replaces every table with the image in one write transaction:
+// the old rows go, the image's rows come, and only a verified checksum
+// commits.
+func (b *Backend) Import(ctx context.Context, r io.Reader, check schema.ImageCheck) error {
+	tx, err := b.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	w := tx.(*wtx)
+	defer w.Rollback()
+	for i := range slices.Backward(b.d.Tables) {
+		if _, err := w.q.exec("DELETE FROM " + b.d.T(uint16(i)).Name); err != nil {
+			return classify(err)
+		}
+	}
+	if _, err := schema.ReadImage(r, b.d, check, func(t uint16, row []any) error {
+		_, err := w.q.exec(b.sql[t].put, row...)
+		return classify(err)
+	}); err != nil {
+		return err
+	}
+	if w.keys != nil {
+		if _, err := w.q.exec(`DELETE FROM temp.chg`); err != nil {
+			return err
+		}
+		w.keys = nil
+	}
+	return w.Commit()
+}
+
+// Migrate runs the structural migrations from → to, each in its own
+// transaction with foreign keys off, after a copy of the file at
+// <path>.pre-<from>.db (a native copy: the image format needs the
+// description of the schema it writes, which this program has only for
+// the current one). The newest PreMigrateKeep copies stay.
+// The steps must cover from+1..to; the engine refuses schemas below its
+// baseline before it gets here.
+func (b *Backend) Migrate(ctx context.Context, from, to int) error {
+	if from == to {
+		return nil
+	}
+	var steps []migration
+	for _, m := range migrations() {
+		if m.To > from && m.To <= to {
+			steps = append(steps, m)
+		}
+	}
+	if from > to || len(steps) != to-from || steps[0].To != from+1 {
+		return fmt.Errorf("sqlite: no migration %d → %d", from, to)
+	}
+	if _, err := b.wc.ExecContext(ctx, `VACUUM INTO ?`, fmt.Sprintf("%s.pre-%d.db", b.c.Path, from)); err != nil {
+		return err
+	}
+	prunePreMigrate(b.fs, strings.TrimSuffix(b.c.LockName, ".lock"))
+	for _, m := range steps {
+		if err := b.runMigration(ctx, m); err != nil {
+			return fmt.Errorf("sqlite: migration to %d: %w", m.To, err)
+		}
+	}
+	if b.c.CheckCapture {
+		return b.capture(ctx)
+	}
+	return nil
+}
+
+func (b *Backend) runMigration(ctx context.Context, m migration) (err error) {
+	if _, err = b.wc.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		return err
+	}
+	defer func() {
+		if _, e := b.wc.ExecContext(ctx, `PRAGMA foreign_keys=ON`); e != nil && err == nil {
+			err = e
+		}
+	}()
+	tx, err := b.wc.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := m.Fn(ctx, b, tx); err != nil {
+		return err
+	}
+	var bad int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_foreign_key_check`).Scan(&bad); err != nil {
+		return err
+	}
+	if bad != 0 {
+		return fmt.Errorf("%d foreign key violations", bad)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE meta SET schema=?, lsn=lsn+1 WHERE id=1`, m.To); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// capKey is one changed row as the capture triggers record it.
+type capKey struct {
+	pk string
+	t  uint16
+}
+
+func (w *wtx) note(t uint16, pk []any) {
+	if w.keys != nil {
+		w.keys[capKey{t: t, pk: capPK(pk)}] = struct{}{}
+	}
+}
+
+// capPK formats a key as json_array does.
+func capPK(pk []any) string {
+	parts := make([]string, len(pk))
+	for i, v := range pk {
+		switch x := v.(type) {
+		case string:
+			parts[i] = jsonString(x)
+		default:
+			parts[i] = fmt.Sprint(x)
+		}
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}
+
+func jsonString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r < 0x20:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// capture creates the TEMP triggers on every table.
+func (b *Backend) capture(ctx context.Context) error {
+	qs := append(make([]string, 0, 1+3*len(b.d.Tables)), `CREATE TEMP TABLE IF NOT EXISTS chg(t INTEGER NOT NULL, pk TEXT NOT NULL)`)
+	for i := range b.d.Tables {
+		t := b.d.T(uint16(i))
+		key := func(row string) string {
+			parts := make([]string, len(t.PK))
+			for j, c := range t.PK {
+				parts[j] = row + "." + t.Cols[c].Name
+			}
+			return "json_array(" + strings.Join(parts, ",") + ")"
+		}
+		ins := func(row string) string { return fmt.Sprintf("INSERT INTO temp.chg VALUES(%d, %s);", t.ID, key(row)) }
+		qs = append(qs,
+			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS chg_%s_i AFTER INSERT ON main.%s BEGIN %s END", t.Name, t.Name, ins("NEW")),
+			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS chg_%s_u AFTER UPDATE ON main.%s BEGIN %s %s END", t.Name, t.Name, ins("OLD"), ins("NEW")),
+			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS chg_%s_d AFTER DELETE ON main.%s BEGIN %s END", t.Name, t.Name, ins("OLD")))
+	}
+	for _, q := range qs {
+		if _, err := b.wc.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// scanCaptured reads the keys of the capture table and closes rows.
+func scanCaptured(rows *sql.Rows) (got map[capKey]struct{}, err error) {
+	defer func() {
+		if cerr := rows.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	got = map[capKey]struct{}{}
+	for rows.Next() {
+		var k capKey
+		if err = rows.Scan(&k.t, &k.pk); err != nil {
+			return nil, err
+		}
+		got[k] = struct{}{}
+	}
+	return got, rows.Err()
+}
+
+// checkCapture compares the triggers' keys with the keys written through
+// Put and Delete and clears the capture table.
+func (w *wtx) checkCapture() error {
+	q := writeQ{w.b.ctx, w.b} // part of Commit: not the caller's ctx
+	rows, err := q.query(`SELECT DISTINCT t, pk FROM temp.chg`)
+	if err != nil {
+		return err
+	}
+	got, err := scanCaptured(rows)
+	if err != nil {
+		return err
+	}
+	if _, err := q.exec(`DELETE FROM temp.chg`); err != nil {
+		return err
+	}
+	for k := range got {
+		if _, ok := w.keys[k]; !ok {
+			return fmt.Errorf("sqlite: %s %s changed without an engine write (cascade missed): %w", w.b.d.T(k.t).Name, k.pk, schema.ErrConstraint)
+		}
+	}
+	for k := range w.keys {
+		if _, ok := got[k]; !ok {
+			return fmt.Errorf("sqlite: %s %s written but not captured", w.b.d.T(k.t).Name, k.pk)
+		}
+	}
+	return nil
+}
+
+// PreMigrateKeep is how many pre-migration copies (<path>.pre-<schema>.db)
+// are kept, the newest by schema.
+const PreMigrateKeep = 3
+
+// prunePreMigrate removes the pre-migration copies of the database
+// beyond the newest PreMigrateKeep; name is the database's FS name
+// (its lock's name without ".lock", the copies lying beside it). A copy
+// that cannot be removed stays.
+func prunePreMigrate(fsys schema.FS, name string) {
+	ms, _ := fsys.Glob(name + ".pre-*.db")
+	type cp struct {
+		name   string
+		schema int
+	}
+	var cs []cp
+	for _, m := range ms {
+		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(m, name+".pre-"), ".db"))
+		if err == nil {
+			cs = append(cs, cp{m, n})
+		}
+	}
+	slices.SortFunc(cs, func(a, b cp) int { return b.schema - a.schema })
+	for _, c := range cs[min(len(cs), PreMigrateKeep):] {
+		_ = fsys.Remove(c.name)
+	}
+}
