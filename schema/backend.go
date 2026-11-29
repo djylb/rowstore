@@ -14,13 +14,9 @@ type FS interface {
 	Remove(name string) error
 }
 
-// Meta is what a backend reports of its data: the schema version (0 = a
-// new, empty store), the cluster epoch and the last lsn. Images carry the
-// same three in their header.
+// Meta holds the schema version. Zero denotes a new, empty store.
 type Meta struct {
 	Schema int
-	Epoch  uint64
-	LSN    uint64
 }
 
 // Backend persists rows. It does no validation,
@@ -45,8 +41,8 @@ type Backend interface {
 	// Read runs fn in one consistent read transaction; reads may run
 	// concurrently with each other and with the writer.
 	Read(ctx context.Context, fn func(RTx) error) error
-	// Export writes a consistent image.
-	Export(ctx context.Context, w io.Writer) (Meta, error)
+	// Export writes a consistent image with the optional opaque position.
+	Export(ctx context.Context, w io.Writer, position []byte) (Meta, error)
 	// Import replaces every table with an image atomically, after the
 	// image checksum has been verified.
 	Import(ctx context.Context, r io.Reader, check ImageCheck) error

@@ -32,7 +32,7 @@ func (k Kind) String() string { return [...]string{"INTEGER", "REAL", "TEXT", "B
 // backend's foreign key only backs it up). Min, on an integer column, is
 // the lowest value a row may hold (a SQL backend's CHECK backs it up).
 // Display marks a column of a Desired table that is not desired state
-// (last_seen_at and the like, the lsn): telemetry may change it.
+// (last_seen_at and similar fields): telemetry may change it.
 type Col struct {
 	Min     *int64
 	Name    string

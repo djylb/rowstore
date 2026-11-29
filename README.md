@@ -14,10 +14,9 @@ Build a descriptor with `schema.Build`. Table IDs follow the order in the
 descriptor. Column and index positions are zero-based, with index 0
 reserved for the primary key.
 
-Include a `meta` table with integer columns `id`, `schema`,
-`cluster_epoch`, and `lsn`. Use `id` as its primary key. When
-`Open` reports schema 0, initialize row 1 with the descriptor version
-and your initial epoch and log sequence number.
+Include a `meta` table with integer columns `id` and `schema`. Use
+`id` as its primary key. When `Open` reports schema 0, initialize row 1
+with the descriptor version.
 
 Pass a `schema.FS` implementation to `Open`. Its `Lock` method should
 provide an exclusive process lock for the database and release it when the
@@ -38,7 +37,7 @@ if meta.Schema == 0 {
         return err
     }
     defer tx.Rollback()
-    row := []any{int64(1), int64(desc.Schema), int64(1), int64(0)}
+    row := []any{int64(1), int64(desc.Schema)}
     if err := tx.Put(desc.ByName("meta").ID, row); err != nil {
         return err
     }
@@ -60,12 +59,13 @@ order used by your descriptor. Use `int64`, `float64`, `string`,
   the write. A successful `Commit` makes it durable. An error matching
   `schema.ErrNotCommitted` confirms rollback. For any other commit error,
   reopen and inspect the durable state before retrying.
-- Use `Export` to stream a consistent image to an `io.Writer`. Use
-  `Import` to atomically replace the contents of a database with an image
-  for the same descriptor. An optional image check can compare the header
-  and metadata with an external envelope before commitment.
+- Use `Export(ctx, w, position)` to stream a consistent image to an
+  `io.Writer`. Supply your position as a byte slice, or use `nil` for
+  an empty position. Use `Import` to atomically replace the contents of
+  a database with an image for the same descriptor. An optional
+  `schema.ImageCheck` receives the header (including `Position`) and
+  meta row before commit.
 - Use `WithImageMagic` if your application defines its own eight-byte
   format identifier. Configure both endpoints with the same identifier.
 
-See [the exported API](API.md) for the row encodings, error values, and
-transaction interfaces.
+Use `go doc` on the `schema` and `sqlite` packages for API details.

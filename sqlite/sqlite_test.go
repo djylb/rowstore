@@ -3,6 +3,7 @@ package sqlite_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -46,15 +47,13 @@ func TestSQLiteImageRoundTrip(t *testing.T) {
 	d := schema.MustBuild(1, []schema.Table{
 		{Name: "meta", PK: []int{0}, Cols: []schema.Col{
 			{Name: "id", Kind: schema.Int}, {Name: "schema", Kind: schema.Int},
-			{Name: "cluster_epoch", Kind: schema.Int}, {Name: "lsn", Kind: schema.Int},
 		}},
 		{Name: "items", PK: []int{0}, Cols: []schema.Col{
 			{Name: "id", Kind: schema.Int}, {Name: "name", Kind: schema.Text},
 		}, Index: []schema.Index{{Name: "item_names", Cols: []int{1}, Unique: true}}},
 	})
-	open := func(name string) *sqlite.Backend {
+	open := func(name string, dir string) *sqlite.Backend {
 		t.Helper()
-		dir := t.TempDir()
 		b := sqlite.File(filepath.Join(dir, name), name+".lock")
 		if _, err := b.Open(ctx, fileSystem(dir), d); err != nil {
 			t.Fatal(err)
@@ -66,13 +65,14 @@ func TestSQLiteImageRoundTrip(t *testing.T) {
 		})
 		return b
 	}
-	source := open("source.db")
+	dir := t.TempDir()
+	source := open("source.db", dir)
 	tx, err := source.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := tx.Put(0, []any{int64(1), int64(1), int64(2), int64(3)}); err != nil {
+	if err := tx.Put(0, []any{int64(1), int64(1)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Put(1, []any{int64(1), "oak"}); err != nil {
@@ -82,26 +82,60 @@ func TestSQLiteImageRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var image bytes.Buffer
-	meta, err := source.Export(ctx, &image)
-	if err != nil || meta != (schema.Meta{Schema: 1, Epoch: 2, LSN: 3}) {
-		t.Fatalf("export metadata = %+v, error = %v", meta, err)
-	}
-	target := open("target.db")
-	if err := target.Import(ctx, bytes.NewReader(image.Bytes()), nil); err != nil {
+	if err := source.Close(); err != nil {
 		t.Fatal(err)
 	}
-	tampered := append(bytes.Clone(image.Bytes()), 0)
-	if err := target.Import(ctx, bytes.NewReader(tampered), nil); err == nil {
-		t.Fatal("import accepted data after the image checksum")
+	if meta, err := source.Open(ctx, fileSystem(dir), d); err != nil || meta.Schema != 1 {
+		t.Fatalf("reopen metadata = %+v, error = %v", meta, err)
 	}
+	target := open("target.db", t.TempDir())
+	for _, tc := range []struct {
+		name     string
+		position []byte
+	}{
+		{"opaque", []byte{0xff, 0, 0x80}},
+		{"empty", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var image bytes.Buffer
+			meta, err := source.Export(ctx, &image, tc.position)
+			if err != nil || meta.Schema != 1 {
+				t.Fatalf("export metadata = %+v, error = %v", meta, err)
+			}
+			checked := false
+			check := func(hdr schema.ImageHeader, row []any) error {
+				checked = true
+				if hdr.Schema != 1 || !bytes.Equal(hdr.Position, tc.position) || d.MetaOf(row).Schema != 1 {
+					return fmt.Errorf("unexpected image header %+v or meta row %v", hdr, row)
+				}
+				return nil
+			}
+			if err := target.Import(ctx, bytes.NewReader(image.Bytes()), check); err != nil {
+				t.Fatal(err)
+			}
+			if !checked {
+				t.Fatal("import skipped the image check")
+			}
+			tampered := append(bytes.Clone(image.Bytes()), 0)
+			if err := target.Import(ctx, bytes.NewReader(tampered), nil); err == nil {
+				t.Fatal("import accepted data after the image checksum")
+			}
+			if len(tc.position) > 0 {
+				tampered = bytes.Clone(image.Bytes())
+				tampered[len(schema.ImageMagic)+4+1] ^= 0xff
+				if err := target.Import(ctx, bytes.NewReader(tampered), nil); err == nil {
+					t.Fatal("import accepted a changed position with the original checksum")
+				}
+			}
 
-	var restored bytes.Buffer
-	if _, err := target.Export(ctx, &restored); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(image.Bytes(), restored.Bytes()) {
-		t.Fatal("image changed during round trip")
+			var restored bytes.Buffer
+			if _, err := target.Export(ctx, &restored, tc.position); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(image.Bytes(), restored.Bytes()) {
+				t.Fatal("image changed during round trip")
+			}
+		})
 	}
 }
 

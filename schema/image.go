@@ -222,62 +222,95 @@ func ReadRow(r ByteReader, d *Desc, t uint64) (key, after []any, err error) {
 	return key, after, nil
 }
 
-// Image format: magic, schema u32, epoch u64, lsn u64 (big
-// endian), rows in table then key order, 0xFF, SHA-256 of every byte
-// before it (the 0xFF included).
+// Image format: magic, schema u32 (big endian), position length uvarint,
+// position bytes, rows in table then key order, 0xFF, SHA-256 of every byte
+// before the checksum.
 const (
-	ImageMagic = "ROWIMG01"
-	// ImageHeaderSize is the size of magic, schema, epoch and lsn.
-	ImageHeaderSize = 8 + 4 + 8 + 8
+	// ImageMagic is the default eight-byte image format identifier.
+	ImageMagic = "ROWIMG02"
+
+	imagePrefixSize = len(ImageMagic) + 4
 	imageEnd        = 0xFF
 )
 
-// AppendImageHeader appends the image header of m.
-func AppendImageHeader(b []byte, m Meta) []byte {
-	return appendImageHeader(b, m, ImageMagic)
+// ImageHeader holds the schema version and the caller's opaque position.
+type ImageHeader struct {
+	Position []byte
+	Schema   int
 }
 
-func appendImageHeader(b []byte, m Meta, magic string) []byte {
+// AppendImageHeader appends h to b. A nil or empty position encodes as zero bytes.
+func AppendImageHeader(b []byte, h ImageHeader) []byte {
+	b = appendImagePrefix(b, h.Schema, len(h.Position), ImageMagic)
+	return append(b, h.Position...)
+}
+
+func appendImagePrefix(b []byte, schemaVersion, positionLen int, magic string) []byte {
 	b = append(b, magic...)
-	b = binary.BigEndian.AppendUint32(b, uint32(m.Schema)) // small schema number
-	b = binary.BigEndian.AppendUint64(b, m.Epoch)
-	return binary.BigEndian.AppendUint64(b, m.LSN)
+	b = binary.BigEndian.AppendUint32(b, uint32(schemaVersion))
+	return binary.AppendUvarint(b, uint64(positionLen))
 }
 
-// ParseImageHeader reads a header written by AppendImageHeader.
-func ParseImageHeader(b []byte) (Meta, error) {
-	return parseImageHeader(b, ImageMagic)
+// ParseImageHeader reads a header written by AppendImageHeader. It accepts
+// trailing bytes and returns a caller-owned position, nil when empty.
+func ParseImageHeader(b []byte) (ImageHeader, error) {
+	return readImageHeader(bytes.NewReader(b), ImageMagic)
 }
 
-func parseImageHeader(b []byte, magic string) (Meta, error) {
-	if len(b) < ImageHeaderSize || string(b[:8]) != magic {
-		return Meta{}, errors.New("schema: not a store image")
+func readImageHeader(r interface {
+	io.Reader
+	io.ByteReader
+}, magic string) (ImageHeader, error) {
+	var prefix [imagePrefixSize]byte
+	if _, err := io.ReadFull(r, prefix[:]); err != nil {
+		return ImageHeader{}, fmt.Errorf("schema: image header: %w", err)
 	}
-	return Meta{Schema: int(binary.BigEndian.Uint32(b[8:])), Epoch: binary.BigEndian.Uint64(b[12:]), LSN: binary.BigEndian.Uint64(b[20:])}, nil
+	if string(prefix[:len(ImageMagic)]) != magic {
+		return ImageHeader{}, errors.New("schema: not a store image")
+	}
+	n, err := binary.ReadUvarint(r)
+	if err != nil {
+		return ImageHeader{}, fmt.Errorf("schema: image position length: %w", err)
+	}
+	if n > math.MaxInt {
+		return ImageHeader{}, errors.New("schema: image position length exceeds int")
+	}
+	hdr := ImageHeader{Schema: int(binary.BigEndian.Uint32(prefix[len(ImageMagic):]))}
+	if n == 0 {
+		return hdr, nil
+	}
+	// Grow only as bytes arrive so a truncated image cannot force an
+	// allocation based on the declared length alone.
+	var position bytes.Buffer
+	if _, err := io.CopyN(&position, r, int64(n)); err != nil {
+		return ImageHeader{}, fmt.Errorf("schema: image position: %w", err)
+	}
+	hdr.Position = position.Bytes()
+	return hdr, nil
 }
 
-// MetaOf returns schema, epoch and lsn of a meta table row.
+// MetaOf returns the schema version of a meta table row.
 func (d *Desc) MetaOf(row []any) Meta {
-	t := d.ByName("meta")
-	i := func(c string) int64 { v, _ := row[t.Col(c)].(int64); return v }
-	return Meta{Schema: int(i("schema")), Epoch: uint64(i("cluster_epoch")), LSN: uint64(i("lsn"))} // uint64 bit pattern
+	version, _ := row[d.ByName("meta").Col("schema")].(int64)
+	return Meta{Schema: int(version)}
 }
 
 // ExportImage writes an image within one consistent backend read.
 // The descriptor is taken only after the backend has started the read.
-func ExportImage(ctx context.Context, w io.Writer, read func(context.Context, func(RTx) error) error, desc func() *Desc) (Meta, error) {
+func ExportImage(ctx context.Context, w io.Writer, position []byte, read func(context.Context, func(RTx) error) error, desc func() *Desc) (Meta, error) {
 	var m Meta
 	err := read(ctx, func(r RTx) error {
 		var err error
-		m, err = WriteImage(w, desc(), r)
+		m, err = WriteImage(w, desc(), r, position)
 		return err
 	})
 	return m, err
 }
 
 // WriteImage writes the image of what r reads: every table of d in table
-// then key order. The caller supplies one read transaction.
-func WriteImage(w io.Writer, d *Desc, r RTx) (Meta, error) {
+// then key order. The caller supplies one read transaction and an optional
+// opaque position, which is written verbatim.
+func WriteImage(w io.Writer, d *Desc, r RTx, position []byte) (Meta, error) {
 	meta := d.ByName("meta")
 	if meta == nil {
 		return Meta{}, errors.New("schema: image requires a meta table")
@@ -295,8 +328,14 @@ func WriteImage(w io.Writer, d *Desc, r RTx) (Meta, error) {
 	}
 	h := sha256.New()
 	bw := bufio.NewWriterSize(io.MultiWriter(w, h), 64<<10)
-	var buf []byte
-	buf = appendImageHeader(buf, m, d.magic())
+	buf := appendImagePrefix(nil, m.Schema, len(position), d.magic())
+	if _, err := bw.Write(buf); err != nil {
+		return Meta{}, err
+	}
+	if _, err := bw.Write(position); err != nil {
+		return Meta{}, err
+	}
+	buf = buf[:0]
 	var werr error
 	for i := range d.Tables {
 		t := &d.Tables[i]
@@ -345,36 +384,32 @@ func (r *hashReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// ImageCheck validates the cursor and meta row before an import commits.
-type ImageCheck func(Meta, []any) error
+// ImageCheck validates the image header and meta row before an import commits.
+type ImageCheck func(ImageHeader, []any) error
 
 // ReadImage reads an image of schema d.Schema, calling fn with every row
 // in order, and fails at the end when the checksum does not match; a
 // caller stages the rows and keeps them only when ReadImage returns nil.
-func ReadImage(r io.Reader, d *Desc, check ImageCheck, fn func(t uint16, row []any) error) (Meta, error) {
+func ReadImage(r io.Reader, d *Desc, check ImageCheck, fn func(t uint16, row []any) error) (ImageHeader, error) {
 	hr := &hashReader{br: bufio.NewReaderSize(r, 64<<10), h: sha256.New()}
-	hdr := make([]byte, ImageHeaderSize)
-	if _, err := io.ReadFull(hr, hdr); err != nil {
-		return Meta{}, fmt.Errorf("schema: image header: %w", err)
-	}
-	m, err := parseImageHeader(hdr, d.magic())
+	hdr, err := readImageHeader(hr, d.magic())
 	if err != nil {
-		return Meta{}, err
+		return ImageHeader{}, err
 	}
-	if m.Schema != d.Schema {
-		return m, fmt.Errorf("schema: image of schema %d, want %d", m.Schema, d.Schema)
+	if hdr.Schema != d.Schema {
+		return hdr, fmt.Errorf("schema: image of schema %d, want %d", hdr.Schema, d.Schema)
 	}
 	last := -1
 	var lastKey []any
 	meta := d.ByName("meta")
 	if meta == nil {
-		return m, errors.New("schema: image requires a meta table")
+		return hdr, errors.New("schema: image requires a meta table")
 	}
 	var metaRow []any
 	for {
 		b, err := hr.br.Peek(1)
 		if err != nil {
-			return m, fmt.Errorf("schema: image truncated: %w", err)
+			return hdr, fmt.Errorf("schema: image truncated: %w", err)
 		}
 		if b[0] == imageEnd {
 			_, _ = hr.ReadByte()
@@ -382,53 +417,53 @@ func ReadImage(r io.Reader, d *Desc, check ImageCheck, fn func(t uint16, row []a
 		}
 		t, err := binary.ReadUvarint(hr)
 		if err != nil {
-			return m, err
+			return hdr, err
 		}
 		key, after, err := ReadRow(hr, d, t)
 		if err != nil {
-			return m, err
+			return hdr, err
 		}
 		if after == nil {
-			return m, errors.New("schema: delete in an image")
+			return hdr, errors.New("schema: delete in an image")
 		}
 		if int(t) < last || int(t) == last && CompareKeys(lastKey, key) >= 0 {
-			return m, errors.New("schema: image rows out of order")
+			return hdr, errors.New("schema: image rows out of order")
 		}
 		last, lastKey = int(t), key
 		if uint16(t) == meta.ID {
 			metaRow = after
 		}
 		if err := fn(uint16(t), after); err != nil {
-			return m, err
+			return hdr, err
 		}
 	}
 	want := hr.h.Sum(nil)
 	got := make([]byte, len(want))
 	if _, err := io.ReadFull(hr.br, got); err != nil {
-		return m, fmt.Errorf("schema: image checksum: %w", err)
+		return hdr, fmt.Errorf("schema: image checksum: %w", err)
 	}
 	if string(got) != string(want) {
-		return m, errors.New("schema: image checksum mismatch")
+		return hdr, errors.New("schema: image checksum mismatch")
 	}
 	// The header is what backups and standbys trust before reading the
 	// rows: it must be the meta row it summarises.
 	if metaRow == nil {
-		return m, errors.New("schema: image without a meta row")
+		return hdr, errors.New("schema: image without a meta row")
 	}
 	inner := d.MetaOf(metaRow)
-	if inner != m {
-		return m, fmt.Errorf("schema: image header %+v, meta row %+v", m, inner)
+	if inner.Schema != hdr.Schema {
+		return hdr, fmt.Errorf("schema: image header schema %d, meta row schema %d", hdr.Schema, inner.Schema)
 	}
 	if _, err := hr.br.Peek(1); !errors.Is(err, io.EOF) {
 		if err == nil {
 			err = errors.New("schema: trailing image bytes")
 		}
-		return m, err
+		return hdr, err
 	}
 	if check != nil {
-		if err := check(m, metaRow); err != nil {
-			return m, err
+		if err := check(hdr, metaRow); err != nil {
+			return hdr, err
 		}
 	}
-	return m, nil
+	return hdr, nil
 }

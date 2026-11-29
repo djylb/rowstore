@@ -173,13 +173,10 @@ func (b *Backend) Open(ctx context.Context, fsys schema.FS, d *schema.Desc) (m s
 			return m, err
 		}
 	} else {
-		var schemaN int
-		var epoch, lsn int64
-		qerr := b.wc.QueryRowContext(ctx, `SELECT schema, cluster_epoch, lsn FROM meta WHERE id=1`).Scan(&schemaN, &epoch, &lsn)
+		qerr := b.wc.QueryRowContext(ctx, `SELECT schema FROM meta WHERE id=1`).Scan(&m.Schema)
 		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
 			return m, qerr
 		}
-		m = schema.Meta{Schema: schemaN, Epoch: uint64(epoch), LSN: uint64(lsn)} // uint64 bit pattern
 	}
 	if b.c.CheckCapture && (m.Schema == 0 || m.Schema == d.Schema) {
 		if err = b.capture(ctx); err != nil {
@@ -550,9 +547,9 @@ func (b *Backend) Drop() (err error) {
 	return classify(verr)
 }
 
-// Export writes the image of one read transaction (replaces VACUUM INTO).
-func (b *Backend) Export(ctx context.Context, w io.Writer) (schema.Meta, error) {
-	return schema.ExportImage(ctx, w, b.Read, func() *schema.Desc { return b.d })
+// Export writes a consistent image with the optional opaque position.
+func (b *Backend) Export(ctx context.Context, w io.Writer, position []byte) (schema.Meta, error) {
+	return schema.ExportImage(ctx, w, position, b.Read, func() *schema.Desc { return b.d })
 }
 
 // Import replaces every table with the image in one write transaction:
@@ -644,7 +641,7 @@ func (b *Backend) runMigration(ctx context.Context, m migration) (err error) {
 	if bad != 0 {
 		return fmt.Errorf("%d foreign key violations", bad)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE meta SET schema=?, lsn=lsn+1 WHERE id=1`, m.To); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE meta SET schema=? WHERE id=1`, m.To); err != nil {
 		return err
 	}
 	return tx.Commit()

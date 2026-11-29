@@ -2,6 +2,8 @@ package schema_test
 
 import (
 	"bytes"
+	"encoding/binary"
+	"math"
 	"testing"
 
 	"github.com/djylb/rowstore/schema"
@@ -53,9 +55,9 @@ func TestRowSizeMatchesEncoding(t *testing.T) {
 	key := []any{int64(7)}
 	after := []any{int64(7), "name", []byte{1, 2, 3}, nil, 1.5}
 	for _, c := range []struct {
-		t          uint16
 		key, after []any
-	}{{3, key, after}, {300, key, nil}} {
+		t          uint16
+	}{{key, after, 3}, {key, nil, 300}} {
 		if got, want := schema.RowSize(c.t, c.key, c.after), len(schema.AppendRow(nil, c.t, c.key, c.after)); got != want {
 			t.Errorf("RowSize(%d) = %d, encoding is %d", c.t, got, want)
 		}
@@ -63,20 +65,48 @@ func TestRowSizeMatchesEncoding(t *testing.T) {
 }
 
 func TestImageHeaderRoundTrip(t *testing.T) {
-	m := schema.Meta{Schema: 44, Epoch: 1 << 40, LSN: 123456789}
-	b := schema.AppendImageHeader(nil, m)
-	if len(b) != schema.ImageHeaderSize {
-		t.Fatalf("header is %d bytes, want %d", len(b), schema.ImageHeaderSize)
+	for _, tc := range []struct {
+		name     string
+		position []byte
+	}{
+		{"opaque", bytes.Repeat([]byte{0xff, 0, 0x80}, 50)},
+		{"nil", nil},
+		{"empty", []byte{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hdr := schema.ImageHeader{Schema: 44, Position: tc.position}
+			b := schema.AppendImageHeader(nil, hdr)
+			got, err := schema.ParseImageHeader(append(b, 0xff))
+			if err != nil || got.Schema != hdr.Schema || !bytes.Equal(got.Position, hdr.Position) {
+				t.Fatalf("ParseImageHeader = %+v, %v", got, err)
+			}
+			if len(tc.position) == 0 && got.Position != nil {
+				t.Fatal("empty position must decode to nil")
+			}
+		})
 	}
-	got, err := schema.ParseImageHeader(b)
-	if err != nil || got != m {
-		t.Fatalf("ParseImageHeader = %+v, %v", got, err)
-	}
-	b[0] ^= 0xFF
-	if _, err := schema.ParseImageHeader(b); err == nil {
-		t.Fatal("wrong magic accepted")
-	}
-	if _, err := schema.ParseImageHeader(b[:schema.ImageHeaderSize-1]); err == nil {
-		t.Fatal("short header accepted")
+}
+
+func TestParseImageHeaderRejectsDamage(t *testing.T) {
+	hdr := schema.AppendImageHeader(nil, schema.ImageHeader{Schema: 44, Position: []byte{7}})
+	prefix := hdr[:len(schema.ImageMagic)+4]
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"old magic", append([]byte("ROWIMG01"), hdr[len(schema.ImageMagic):]...)},
+		{"short prefix", prefix[:len(prefix)-1]},
+		{"missing length", prefix},
+		{"short length", append(bytes.Clone(prefix), 0x80)},
+		{"overflowing length", append(bytes.Clone(prefix), bytes.Repeat([]byte{0xff}, 10)...)},
+		{"unrepresentable length", binary.AppendUvarint(bytes.Clone(prefix), uint64(math.MaxInt)+1)},
+		{"short position", hdr[:len(hdr)-1]},
+		{"huge truncated position", binary.AppendUvarint(bytes.Clone(prefix), math.MaxInt)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := schema.ParseImageHeader(tc.data); err == nil {
+				t.Fatal("accepted damaged header")
+			}
+		})
 	}
 }
