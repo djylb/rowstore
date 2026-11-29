@@ -14,27 +14,27 @@ import (
 // in any order within a transaction.
 func tableDDL(t *schema.Table, name string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "CREATE TABLE %s(", name)
+	b.WriteString(fmt.Sprintf("CREATE TABLE %s(", name))
 	rowid := len(t.PK) == 1 && t.Cols[t.PK[0]].Kind == schema.Int
 	for i, c := range t.Cols {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "%s %s", c.Name, c.Kind)
+		b.WriteString(fmt.Sprintf("%s %s", c.Name, c.Kind))
 		if rowid && t.PK[0] == i {
 			b.WriteString(" PRIMARY KEY")
 		} else if !c.Null {
 			b.WriteString(" NOT NULL")
 		}
 		if c.Ref != "" {
-			fmt.Fprintf(&b, " REFERENCES %s ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED", c.Ref)
+			b.WriteString(fmt.Sprintf(" REFERENCES %s ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED", c.Ref))
 		}
 		if c.Min != nil {
-			fmt.Fprintf(&b, " CHECK(%s >= %d)", c.Name, *c.Min)
+			b.WriteString(fmt.Sprintf(" CHECK(%s >= %d)", c.Name, *c.Min))
 		}
 	}
 	if !rowid {
-		fmt.Fprintf(&b, ", PRIMARY KEY(%s)) WITHOUT ROWID", colList(t, t.PK))
+		b.WriteString(fmt.Sprintf(", PRIMARY KEY(%s)) WITHOUT ROWID", colList(t, t.PK)))
 	} else {
 		b.WriteString(")")
 	}
@@ -96,6 +96,8 @@ func zeroLit(k schema.Kind) string {
 		return "''"
 	case schema.Blob:
 		return "x''"
+	case schema.Int, schema.Real:
+		return "0"
 	}
 	return "0"
 }

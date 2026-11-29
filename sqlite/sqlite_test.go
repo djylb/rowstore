@@ -104,3 +104,16 @@ func TestSQLiteImageRoundTrip(t *testing.T) {
 		t.Fatal("image changed during round trip")
 	}
 }
+
+func TestDriverOpensFileBackend(t *testing.T) {
+	if sqlite.Driver.Name != "sqlite" {
+		t.Fatalf("driver name %q", sqlite.Driver.Name)
+	}
+	b, err := sqlite.Driver.Open(filepath.Join(t.TempDir(), "store.db"))
+	if err != nil || b == nil {
+		t.Fatalf("sqlite.Driver.Open = %v, %v", b, err)
+	}
+	if _, ok := b.(*sqlite.Backend); !ok {
+		t.Fatalf("sqlite.Driver.Open returned %T", b)
+	}
+}
