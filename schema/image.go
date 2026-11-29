@@ -227,7 +227,7 @@ func ReadRow(r ByteReader, d *Desc, t uint64) (key, after []any, err error) {
 // before the checksum.
 const (
 	// ImageMagic is the default eight-byte image format identifier.
-	ImageMagic = "ROWIMG02"
+	ImageMagic = "ROWIMG01"
 
 	imagePrefixSize = len(ImageMagic) + 4
 	imageEnd        = 0xFF

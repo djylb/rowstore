@@ -76,6 +76,9 @@ func TestImageHeaderRoundTrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			hdr := schema.ImageHeader{Schema: 44, Position: tc.position}
 			b := schema.AppendImageHeader(nil, hdr)
+			if string(b[:8]) != "ROWIMG01" {
+				t.Fatalf("image magic = %q, want ROWIMG01", b[:8])
+			}
 			got, err := schema.ParseImageHeader(append(b, 0xff))
 			if err != nil || got.Schema != hdr.Schema || !bytes.Equal(got.Position, hdr.Position) {
 				t.Fatalf("ParseImageHeader = %+v, %v", got, err)
@@ -94,7 +97,7 @@ func TestParseImageHeaderRejectsDamage(t *testing.T) {
 		name string
 		data []byte
 	}{
-		{"old magic", append([]byte("ROWIMG01"), hdr[len(schema.ImageMagic):]...)},
+		{"wrong magic", append([]byte("ROWIMG02"), hdr[len(schema.ImageMagic):]...)},
 		{"short prefix", prefix[:len(prefix)-1]},
 		{"missing length", prefix},
 		{"short length", append(bytes.Clone(prefix), 0x80)},

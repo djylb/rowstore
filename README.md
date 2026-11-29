@@ -51,6 +51,40 @@ The example uses the column order listed above. Supply every column in the
 order used by your descriptor. Use `int64`, `float64`, `string`,
 `[]byte`, or `nil` for row values.
 
+## Upgrade an existing database
+
+Use `sqlite.New` with `Config.Migrations` to supply the SQLite schema
+changes for your application. List steps in ascending target version, with
+one step for each target version after the oldest schema you support, up
+through `desc.Schema`. For example, to upgrade version 1 to 2:
+
+```go
+backend := sqlite.New(sqlite.Config{
+    Path:     databasePath,
+    LockName: lockName,
+    Migrations: []sqlite.Migration{
+        {
+            To: 2,
+            Run: func(ctx context.Context, tx *sql.Tx) error {
+                _, err := tx.ExecContext(ctx,
+                    "ALTER TABLE items ADD COLUMN label TEXT NOT NULL DEFAULT ''")
+                return err
+            },
+        },
+    },
+})
+```
+
+After `Open`, if `meta.Schema` is positive and less than `desc.Schema`,
+call `backend.Migrate(ctx, meta.Schema, desc.Schema)` before reading or
+writing rows. Each callback uses the supplied transaction for its SQL.
+SQLite checks foreign keys before committing each step. On error, the
+failing step rolls back and any earlier committed steps remain. The
+database copy taken before the upgrade is at `<path>.pre-<from>.db`;
+the newest `sqlite.PreMigrateKeep` copies are retained. Use a lock name
+that mirrors the database name with a `.lock` suffix so the filesystem
+can find the copies.
+
 ## Read, write, and copy rows
 
 - Use `Read` for a consistent view. `Get` reads by primary key, and
@@ -65,7 +99,8 @@ order used by your descriptor. Use `int64`, `float64`, `string`,
   a database with an image for the same descriptor. An optional
   `schema.ImageCheck` receives the header (including `Position`) and
   meta row before commit.
-- Use `WithImageMagic` if your application defines its own eight-byte
-  format identifier. Configure both endpoints with the same identifier.
+- The default image format identifier is `ROWIMG01`. Use `WithImageMagic`
+  if your application defines its own eight-byte identifier. Configure
+  both endpoints with the same identifier.
 
 Use `go doc` on the `schema` and `sqlite` packages for API details.

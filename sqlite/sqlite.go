@@ -24,12 +24,24 @@ type Config struct {
 	Path string
 	// LockName is the FS name of the lock; "" = Path + ".lock" (an FS
 	// rooted at the data directory takes relative names only).
-	LockName  string
-	ReadConns int // 0 = 4
+	LockName string
+	// Migrations lists the supported upgrade steps in ascending order by To.
+	// An empty list supports opening databases at the current schema.
+	Migrations []Migration
+	ReadConns  int // 0 = 4
 	// CheckCapture keeps TEMP triggers that record every changed key and
 	// fails a commit whose writes differ from them: a cascade the
 	// engine did not write shows up. Tests only.
 	CheckCapture bool
+}
+
+// Migration upgrades the schema from To-1 to To in a SQLite transaction.
+// Run must be set. It executes with foreign keys disabled and returns an
+// error to roll the step back and leaves transaction control and the schema
+// version update to the backend.
+type Migration struct {
+	Run func(ctx context.Context, tx *sql.Tx) error
+	To  int
 }
 
 // File is the backend of the database file path, locked by the FS
@@ -64,6 +76,7 @@ func New(c Config) *Backend {
 	if c.LockName == "" {
 		c.LockName = c.Path + ".lock"
 	}
+	c.Migrations = slices.Clone(c.Migrations)
 	return &Backend{c: c, stmts: map[string]*sql.Stmt{}}
 }
 
@@ -587,19 +600,26 @@ func (b *Backend) Import(ctx context.Context, r io.Reader, check schema.ImageChe
 // <path>.pre-<from>.db (a native copy: the image format needs the
 // description of the schema it writes, which this program has only for
 // the current one). The newest PreMigrateKeep copies stay.
-// The steps must cover from+1..to; the engine refuses schemas below its
-// baseline before it gets here.
+// Call Migrate after Open and before using the database. Config.Migrations
+// must cover from+1 through to. If a step fails, earlier committed steps
+// remain in place.
 func (b *Backend) Migrate(ctx context.Context, from, to int) error {
 	if from == to {
 		return nil
 	}
-	var steps []migration
-	for _, m := range migrations() {
-		if m.To > from && m.To <= to {
-			steps = append(steps, m)
+	var steps []Migration
+	version := from
+	for _, step := range b.c.Migrations {
+		if step.To <= from || step.To > to {
+			continue
 		}
+		if step.To-1 != version {
+			return fmt.Errorf("sqlite: no migration %d → %d", from, to)
+		}
+		steps = append(steps, step)
+		version = step.To
 	}
-	if from > to || len(steps) != to-from || steps[0].To != from+1 {
+	if version != to {
 		return fmt.Errorf("sqlite: no migration %d → %d", from, to)
 	}
 	if _, err := b.wc.ExecContext(ctx, `VACUUM INTO ?`, fmt.Sprintf("%s.pre-%d.db", b.c.Path, from)); err != nil {
@@ -617,12 +637,12 @@ func (b *Backend) Migrate(ctx context.Context, from, to int) error {
 	return nil
 }
 
-func (b *Backend) runMigration(ctx context.Context, m migration) (err error) {
+func (b *Backend) runMigration(ctx context.Context, m Migration) (err error) {
 	if _, err = b.wc.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
 		return err
 	}
 	defer func() {
-		if _, e := b.wc.ExecContext(ctx, `PRAGMA foreign_keys=ON`); e != nil && err == nil {
+		if _, e := b.wc.ExecContext(context.WithoutCancel(ctx), `PRAGMA foreign_keys=ON`); e != nil && err == nil {
 			err = e
 		}
 	}()
@@ -631,7 +651,7 @@ func (b *Backend) runMigration(ctx context.Context, m migration) (err error) {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := m.Fn(ctx, b, tx); err != nil {
+	if err := m.Run(ctx, tx); err != nil {
 		return err
 	}
 	var bad int
