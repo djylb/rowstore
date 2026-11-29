@@ -3,6 +3,7 @@ package sqlite
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/djylb/rowstore/schema"
@@ -14,27 +15,27 @@ import (
 // in any order within a transaction.
 func tableDDL(t *schema.Table, name string) string {
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("CREATE TABLE %s(", name))
+	b.WriteString("CREATE TABLE " + name + "(")
 	rowid := len(t.PK) == 1 && t.Cols[t.PK[0]].Kind == schema.Int
 	for i, c := range t.Cols {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(fmt.Sprintf("%s %s", c.Name, c.Kind))
+		b.WriteString(c.Name + " " + c.Kind.String())
 		if rowid && t.PK[0] == i {
 			b.WriteString(" PRIMARY KEY")
 		} else if !c.Null {
 			b.WriteString(" NOT NULL")
 		}
 		if c.Ref != "" {
-			b.WriteString(fmt.Sprintf(" REFERENCES %s ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED", c.Ref))
+			b.WriteString(" REFERENCES " + c.Ref + " ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED")
 		}
 		if c.Min != nil {
-			b.WriteString(fmt.Sprintf(" CHECK(%s >= %d)", c.Name, *c.Min))
+			b.WriteString(" CHECK(" + c.Name + " >= " + strconv.FormatInt(*c.Min, 10) + ")")
 		}
 	}
 	if !rowid {
-		b.WriteString(fmt.Sprintf(", PRIMARY KEY(%s)) WITHOUT ROWID", colList(t, t.PK)))
+		b.WriteString(", PRIMARY KEY(" + colList(t, t.PK) + ")) WITHOUT ROWID")
 	} else {
 		b.WriteString(")")
 	}

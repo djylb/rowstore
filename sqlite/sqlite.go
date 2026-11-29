@@ -685,7 +685,9 @@ func jsonString(s string) string {
 			b.WriteByte('\\')
 			b.WriteRune(r)
 		case r < 0x20:
-			b.WriteString(fmt.Sprintf(`\u%04x`, r))
+			b.WriteString(`\u`)
+			const hex = "0123456789abcdef"
+			b.Write([]byte{'0', '0', hex[r>>4], hex[r&0xF]})
 		default:
 			b.WriteRune(r)
 		}
