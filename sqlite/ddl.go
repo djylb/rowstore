@@ -77,7 +77,7 @@ func indexDDL(t *schema.Table, i int) string {
 	if x.Unique {
 		kind = "UNIQUE INDEX"
 	}
-	unique := uniqueNull(t, uint16(i))
+	unique := indexHasNullableKey(t, x)
 	cols := make([]string, len(x.Cols))
 	for j, c := range x.Cols {
 		col := t.Cols[c]
@@ -191,6 +191,15 @@ func rangeSQL(t *schema.Table, idx uint16, eq, nlo, nhi int, desc bool) string {
 			where = append(where, sparseWhere(t, sp))
 		}
 	}
+
+	q := "SELECT " + colList(t, allCols(t)) + " FROM " + quote(t.Name)
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	return q + " ORDER BY " + rangeOrder(t, cols, desc) + " LIMIT ?"
+}
+
+func rangeOrder(t *schema.Table, cols []int, desc bool) string {
 	order := append([]int(nil), cols...)
 	for _, c := range t.PK {
 		if !contains(order, c) {
@@ -205,9 +214,5 @@ func rangeSQL(t *schema.Table, idx uint16, eq, nlo, nhi int, desc bool) string {
 	for i, c := range order {
 		ob[i] = quote(t.Cols[c].Name) + dir
 	}
-	q := "SELECT " + colList(t, allCols(t)) + " FROM " + quote(t.Name)
-	if len(where) > 0 {
-		q += " WHERE " + strings.Join(where, " AND ")
-	}
-	return q + " ORDER BY " + strings.Join(ob, ", ") + " LIMIT ?"
+	return strings.Join(ob, ", ")
 }

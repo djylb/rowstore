@@ -10,6 +10,8 @@ import (
 )
 
 func TestInRange(t *testing.T) {
+	t.Parallel()
+
 	key := []any{int64(5), "b"}
 	for _, c := range []struct {
 		lo, hi []any
@@ -29,10 +31,13 @@ func TestInRange(t *testing.T) {
 }
 
 func TestCloneRowCopiesBlobs(t *testing.T) {
-	row := []any{int64(1), []byte("ab"), "x", nil}
+	t.Parallel()
+
+	blob := []byte("ab")
+	row := []any{int64(1), blob, "x", nil}
 	out := schema.CloneRow(row)
-	row[1].([]byte)[0] = 'z'
-	if got := out[1].([]byte); !bytes.Equal(got, []byte("ab")) {
+	blob[0] = 'z'
+	if got, ok := out[1].([]byte); !ok || !bytes.Equal(got, []byte("ab")) {
 		t.Fatalf("clone shares the blob: %q", got)
 	}
 	if out[0] != int64(1) || out[2] != "x" || out[3] != nil {
@@ -41,6 +46,8 @@ func TestCloneRowCopiesBlobs(t *testing.T) {
 }
 
 func TestKeyStringOrdersAndDistinguishes(t *testing.T) {
+	t.Parallel()
+
 	a := schema.KeyString([]any{int64(1), "a"})
 	b := schema.KeyString([]any{int64(1), "b"})
 	if a == b || a != schema.KeyString([]any{int64(1), "a"}) {
@@ -52,6 +59,8 @@ func TestKeyStringOrdersAndDistinguishes(t *testing.T) {
 }
 
 func TestRowSizeMatchesEncoding(t *testing.T) {
+	t.Parallel()
+
 	key := []any{int64(7)}
 	after := []any{int64(7), "name", []byte{1, 2, 3}, nil, 1.5}
 	for _, c := range []struct {
@@ -71,6 +80,8 @@ func headerDesc() *schema.Desc {
 }
 
 func TestImageHeaderMagic(t *testing.T) {
+	t.Parallel()
+
 	d := headerDesc()
 	custom := d.WithImageMagic([8]byte([]byte("APPIMG01")))
 	b := custom.AppendImageHeader(nil, schema.ImageHeader{Schema: 44})
@@ -86,6 +97,8 @@ func TestImageHeaderMagic(t *testing.T) {
 }
 
 func TestImageHeaderRoundTrip(t *testing.T) {
+	t.Parallel()
+
 	d := headerDesc()
 	for _, tc := range []struct {
 		name     string
@@ -96,6 +109,7 @@ func TestImageHeaderRoundTrip(t *testing.T) {
 		{"empty", []byte{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			hdr := schema.ImageHeader{Schema: 44, Position: tc.position}
 			b := d.AppendImageHeader(nil, hdr)
 			if string(b[:8]) != "ROWIMG01" {
@@ -113,6 +127,8 @@ func TestImageHeaderRoundTrip(t *testing.T) {
 }
 
 func TestParseImageHeaderRejectsDamage(t *testing.T) {
+	t.Parallel()
+
 	d := headerDesc()
 	hdr := d.AppendImageHeader(nil, schema.ImageHeader{Schema: 44, Position: []byte{7}})
 	prefix := hdr[:len(schema.ImageMagic)+4]
@@ -130,6 +146,7 @@ func TestParseImageHeaderRejectsDamage(t *testing.T) {
 		{"huge truncated position", binary.AppendUvarint(bytes.Clone(prefix), math.MaxInt)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			if _, err := d.ParseImageHeader(tc.data); err == nil {
 				t.Fatal("accepted damaged header")
 			}

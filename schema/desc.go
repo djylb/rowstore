@@ -13,6 +13,25 @@ import (
 	"slices"
 )
 
+var (
+	errDuplicateTable        = errors.New("twice")
+	errInvalidColumnName     = errors.New("column name")
+	errInvalidIndexName      = errors.New("is invalid or not unique")
+	errInvalidMinimum        = errors.New("minimum on a non-integer column")
+	errInvalidReferenceKey   = errors.New("without an id key")
+	errInvalidSequenceKey    = errors.New("sequence needs an integer id key")
+	errInvalidTableName      = errors.New("schema: table name")
+	errMissingPrimaryKey     = errors.New("has no primary key")
+	errMissingReferenceIndex = errors.New("has no index")
+	errNullValue             = errors.New("NULL in a NOT NULL column")
+	errNullableKey           = errors.New("nullable key column")
+	errTooManyTables         = errors.New("tables (image end marker needs < 127)")
+	errUnknownReference      = errors.New("references")
+	errWrongColumnCount      = errors.New("values for")
+	errWrongKeyCount         = errors.New("key values for")
+	errWrongValueType        = errors.New("column")
+)
+
 // Kind is a column's storage class. Values are int64, float64, string,
 // []byte or nil (Col.Null only).
 type Kind uint8
@@ -106,76 +125,99 @@ func (d *Desc) magic() string {
 // in SQL databases.
 func Build(schema int, ts []Table) (*Desc, error) {
 	d := &Desc{Schema: schema, Tables: ts, children: map[uint16][]Child{}}
-	if len(ts) >= 127 {
-		return nil, fmt.Errorf("schema: %d tables (image end marker needs < 127)", len(ts))
+	if len(ts) >= imageTableLimit {
+		return nil, fmt.Errorf("schema: %d %w", len(ts), errTooManyTables)
 	}
 	names := map[string]uint16{}
 	indexes := map[string]bool{}
 	for i := range ts {
 		t := &ts[i]
 		t.ID = uint16(i)
-		if !validName(t.Name) {
-			return nil, fmt.Errorf("schema: table name %q", t.Name)
-		}
-		for _, c := range t.Cols {
-			if !validName(c.Name) {
-				return nil, fmt.Errorf("schema: %s: column name %q", t.Name, c.Name)
-			}
-		}
-		for _, x := range t.Index {
-			if !validName(x.Name) || indexes[x.Name] {
-				return nil, fmt.Errorf("schema: %s: index name %q is invalid or not unique", t.Name, x.Name)
-			}
-			indexes[x.Name] = true
-		}
-		if _, dup := names[t.Name]; dup {
-			return nil, fmt.Errorf("schema: table %s twice", t.Name)
-		}
-		names[t.Name] = t.ID
-		if len(t.PK) == 0 {
-			return nil, fmt.Errorf("schema: %s has no primary key", t.Name)
-		}
-		if t.Seq && (len(t.PK) != 1 || t.Cols[t.PK[0]].Kind != Int) {
-			return nil, fmt.Errorf("schema: %s: Seq needs an integer id key", t.Name)
-		}
-		for _, c := range t.PK {
-			if t.Cols[c].Null {
-				return nil, fmt.Errorf("schema: %s: nullable key column", t.Name)
-			}
-		}
-		for _, c := range t.Cols {
-			if c.Min != nil && c.Kind != Int {
-				return nil, fmt.Errorf("schema: %s.%s: Min on a %s column", t.Name, c.Name, c.Kind)
-			}
+		if err := validateTable(t, names, indexes); err != nil {
+			return nil, err
 		}
 	}
-	for i := range ts {
-		t := &ts[i]
+	if err := d.buildReferences(names); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+func validateTable(t *Table, names map[string]uint16, indexes map[string]bool) error {
+	if !validName(t.Name) {
+		return fmt.Errorf("%w %q", errInvalidTableName, t.Name)
+	}
+	for _, c := range t.Cols {
+		if !validName(c.Name) {
+			return fmt.Errorf("schema: %s: %w %q", t.Name, errInvalidColumnName, c.Name)
+		}
+	}
+	for _, x := range t.Index {
+		if !validName(x.Name) || indexes[x.Name] {
+			return fmt.Errorf("schema: %s: index name %q %w", t.Name, x.Name, errInvalidIndexName)
+		}
+		indexes[x.Name] = true
+	}
+	if _, dup := names[t.Name]; dup {
+		return fmt.Errorf("schema: table %s %w", t.Name, errDuplicateTable)
+	}
+	names[t.Name] = t.ID
+	return validateColumns(t)
+}
+
+func validateColumns(t *Table) error {
+	if len(t.PK) == 0 {
+		return fmt.Errorf("schema: %s %w", t.Name, errMissingPrimaryKey)
+	}
+	if t.Seq && (len(t.PK) != 1 || t.Cols[t.PK[0]].Kind != Int) {
+		return fmt.Errorf("schema: %s: %w", t.Name, errInvalidSequenceKey)
+	}
+	for _, c := range t.PK {
+		if t.Cols[c].Null {
+			return fmt.Errorf("schema: %s: %w", t.Name, errNullableKey)
+		}
+	}
+	for _, c := range t.Cols {
+		if c.Min != nil && c.Kind != Int {
+			return fmt.Errorf("schema: %s.%s: %w (%s)", t.Name, c.Name, errInvalidMinimum, c.Kind)
+		}
+	}
+	return nil
+}
+
+func (d *Desc) buildReferences(names map[string]uint16) error {
+	for i := range d.Tables {
+		t := &d.Tables[i]
 		for ci, c := range t.Cols {
 			if c.Ref == "" {
 				continue
 			}
 			p, ok := names[c.Ref]
 			if !ok {
-				return nil, fmt.Errorf("schema: %s.%s references %s", t.Name, c.Name, c.Ref)
+				return fmt.Errorf("schema: %s.%s %w %s", t.Name, c.Name, errUnknownReference, c.Ref)
 			}
-			if pt := &ts[p]; len(pt.PK) != 1 || pt.Cols[pt.PK[0]].Kind != Int {
-				return nil, fmt.Errorf("schema: %s.%s references %s without an id key", t.Name, c.Name, c.Ref)
+			if pt := &d.Tables[p]; len(pt.PK) != 1 || pt.Cols[pt.PK[0]].Kind != Int {
+				return fmt.Errorf("schema: %s.%s references %s %w", t.Name, c.Name, c.Ref, errInvalidReferenceKey)
 			}
-			ix := -1 // a full, ordered index: a partial one cannot serve a backend's reference check
-			for n := range len(t.Index) + 1 {
-				if t.IndexCols(uint16(n))[0] == ci && len(t.sparse(uint16(n))) == 0 && !t.uniqueNull(uint16(n)) {
-					ix = n
-					break
-				}
-			}
+			ix := referenceIndex(t, ci)
 			if ix < 0 {
-				return nil, fmt.Errorf("schema: %s.%s has no index", t.Name, c.Name)
+				return fmt.Errorf("schema: %s.%s %w", t.Name, c.Name, errMissingReferenceIndex)
 			}
-			d.children[p] = append(d.children[p], Child{Table: t.ID, Col: ci, Index: uint16(ix)})
+			d.children[p] = append(d.children[p], Child{Table: t.ID, Col: ci, Index: uint16(ix & math.MaxUint16)})
 		}
 	}
-	return d, nil
+	return nil
+}
+
+// referenceIndex finds a full, ordered index that can serve reference checks.
+func referenceIndex(t *Table, col int) int {
+	for n := range len(t.Index) + 1 {
+		idx := uint16(n & math.MaxUint16)
+		if t.IndexCols(idx)[0] == col && len(t.sparse(idx)) == 0 && !t.uniqueNull(idx) {
+			return n
+		}
+	}
+	return -1
 }
 
 // validName reports whether name is a nonempty run of ASCII letters,
@@ -306,7 +348,7 @@ func (t *Table) IndexKey(n uint16, row []any) []any {
 // does).
 func (t *Table) Check(row []any) error {
 	if len(row) != len(t.Cols) {
-		return fmt.Errorf("schema: %s: %d values for %d columns", t.Name, len(row), len(t.Cols))
+		return fmt.Errorf("schema: %s: %d %w %d columns", t.Name, len(row), errWrongColumnCount, len(t.Cols))
 	}
 	for i, c := range t.Cols {
 		if err := checkVal(c, row[i]); err != nil {
@@ -319,7 +361,7 @@ func (t *Table) Check(row []any) error {
 // CheckKey checks primary key values.
 func (t *Table) CheckKey(pk []any) error {
 	if len(pk) != len(t.PK) {
-		return fmt.Errorf("schema: %s: %d key values for %d", t.Name, len(pk), len(t.PK))
+		return fmt.Errorf("schema: %s: %d %w %d", t.Name, len(pk), errWrongKeyCount, len(t.PK))
 	}
 	for i, c := range t.PK {
 		if err := checkVal(t.Cols[c], pk[i]); err != nil {
@@ -330,33 +372,34 @@ func (t *Table) CheckKey(pk []any) error {
 }
 
 func checkVal(c Col, v any) error {
-	switch x := v.(type) {
-	case nil:
-		if !c.Null {
-			return errors.New("NULL in a NOT NULL column")
-		}
-		return nil
-	case int64:
-		if c.Kind == Int {
-			if c.Min != nil && x < *c.Min {
-				return fmt.Errorf("%w: %d below %d", ErrConstraint, x, *c.Min)
-			}
+	if v == nil {
+		if c.Null {
 			return nil
 		}
-	case float64:
-		if c.Kind == Real {
-			return nil
-		}
-	case string:
-		if c.Kind == Text {
-			return nil
-		}
-	case []byte:
-		if c.Kind == Blob {
-			return nil
-		}
+		return errNullValue
 	}
-	return fmt.Errorf("%T in a %s column", v, c.Kind)
+	kind, ok := valueKind(v)
+	if !ok || kind != c.Kind {
+		return fmt.Errorf("%T in a %s %w", v, c.Kind, errWrongValueType)
+	}
+	if x, ok := v.(int64); ok && c.Min != nil && x < *c.Min {
+		return fmt.Errorf("%w: %d below %d", ErrConstraint, x, *c.Min)
+	}
+	return nil
+}
+
+func valueKind(v any) (Kind, bool) {
+	switch v.(type) {
+	case int64:
+		return Int, true
+	case float64:
+		return Real, true
+	case string:
+		return Text, true
+	case []byte:
+		return Blob, true
+	}
+	return 0, false
 }
 
 // Conform converts a value a backend returned to the column's class
@@ -364,7 +407,7 @@ func checkVal(c Col, v any) error {
 func Conform(c Col, v any) (any, error) {
 	switch x := v.(type) {
 	case nil:
-		return nil, nil
+		return v, nil
 	case []byte:
 		if c.Kind == Text {
 			return string(x), nil
@@ -401,18 +444,26 @@ func IsZero(v any) bool {
 	return false
 }
 
+const (
+	nullRank = iota
+	numberRank
+	textRank
+	blobRank
+	unknownRank
+)
+
 func rank(v any) int {
 	switch v.(type) {
 	case nil:
-		return 0
+		return nullRank
 	case int64, float64:
-		return 1
+		return numberRank
 	case string:
-		return 2
+		return textRank
 	case []byte:
-		return 3
+		return blobRank
 	}
-	return 4
+	return unknownRank
 }
 
 // Compare orders values like SQLite: NULL, numbers, text (bytewise),
@@ -438,9 +489,11 @@ func Compare(a, b any) int {
 			return cmp.Compare(x, y)
 		}
 	case string:
-		return cmp.Compare(x, b.(string))
+		y, _ := b.(string) // equal ranks establish the type
+		return cmp.Compare(x, y)
 	case []byte:
-		return bytes.Compare(x, b.([]byte))
+		y, _ := b.([]byte) // equal ranks establish the type
+		return bytes.Compare(x, y)
 	}
 	return 0
 }

@@ -114,7 +114,7 @@ func LoadTables(r RTx, tables []uint16, fn func(uint16, []any) error) error {
 			rowErr = fn(t, row)
 			return rowErr == nil
 		}); err != nil {
-			return err
+			return fmt.Errorf("schema: scan rows: %w", err)
 		}
 		if rowErr != nil {
 			return rowErr

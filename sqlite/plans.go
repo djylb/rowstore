@@ -4,9 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/djylb/rowstore/schema"
+)
+
+var (
+	errNotOpen             = errors.New("sqlite: backend not open")
+	errUnexpectedQueryPlan = errors.New("unexpected query plan")
 )
 
 // CheckPlans asks SQLite for the query plan of every statement the
@@ -21,7 +27,7 @@ import (
 // Close.
 func (b *Backend) CheckPlans(ctx context.Context) error {
 	if b.rdb == nil {
-		return errors.New("sqlite: backend not open")
+		return errNotOpen
 	}
 	var errs []error
 	check := func(name, q string) {
@@ -35,7 +41,7 @@ func (b *Backend) CheckPlans(ctx context.Context) error {
 		check(t.Name+" get", s.get)
 		check(t.Name+" put", s.put)
 		check(t.Name+" delete", s.del)
-		for idx := range uint16(len(t.Index) + 1) {
+		for idx := range uint16((len(t.Index) + 1) & math.MaxUint16) {
 			if uniqueNull(t, idx) {
 				continue
 			}
@@ -54,29 +60,38 @@ func (b *Backend) CheckPlans(ctx context.Context) error {
 func (b *Backend) checkPlan(ctx context.Context, q string) (err error) {
 	rows, err := b.rdb.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, make([]any, strings.Count(q, "?"))...)
 	if err != nil {
-		return err
+		return fmt.Errorf("sqlite: query database: %w", err)
 	}
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	for rows.Next() {
 		var id, parent, aux int
 		var detail string
 		if err := rows.Scan(&id, &parent, &aux, &detail); err != nil {
-			return err
+			return fmt.Errorf("sqlite: scan row: %w", err)
 		}
 		if strings.HasPrefix(detail, "SCAN") || strings.Contains(detail, "AUTOMATIC") || strings.Contains(detail, "TEMP B-TREE") {
-			return fmt.Errorf("%s in %s", detail, q)
+			return fmt.Errorf("%w: %s in %s", errUnexpectedQueryPlan, detail, q)
 		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("sqlite: iterate query plan: %w", err)
+	}
+	return nil
 }
 
 // uniqueNull reports a unique index over a nullable, non-sparse column:
 // indexDDL keeps it as an expression index that orders nothing.
 func uniqueNull(t *schema.Table, idx uint16) bool {
-	if idx == 0 || !t.Index[idx-1].Unique {
+	if idx == 0 {
 		return false
 	}
-	x := t.Index[idx-1]
+	return indexHasNullableKey(t, t.Index[idx-1])
+}
+
+func indexHasNullableKey(t *schema.Table, x schema.Index) bool {
+	if !x.Unique {
+		return false
+	}
 	for _, c := range x.Cols {
 		if t.Cols[c].Null && !contains(x.Sparse, c) {
 			return true

@@ -13,6 +13,27 @@ import (
 	"math"
 )
 
+var (
+	errImageChecksum       = errors.New("schema: image checksum mismatch")
+	errImageDelete         = errors.New("schema: delete in an image")
+	errImageHeaderSchema   = errors.New("schema: image header schema")
+	errImageMagic          = errors.New("schema: not a store image")
+	errImageMetaSchema     = errors.New("schema: image meta schema")
+	errImageMissingMeta    = errors.New("schema: image without a meta row")
+	errImageNeedsMetaRow   = errors.New("schema: image of a store without meta")
+	errImageNeedsMetaTable = errors.New("schema: image requires a meta table")
+	errImageOrder          = errors.New("schema: image rows out of order")
+	errImagePositionLength = errors.New("schema: image position length exceeds int")
+	errImageRowKey         = errors.New("schema: row key differs from its columns")
+	errImageRowOperation   = errors.New("schema: row op")
+	errImageSchema         = errors.New("schema: image of schema")
+	errImageTable          = errors.New("schema: table")
+	errImageTrailingBytes  = errors.New("schema: trailing image bytes")
+	errImageValueCount     = errors.New("values")
+	errImageValueSize      = errors.New("schema: value of")
+	errImageValueTag       = errors.New("schema: value tag")
+)
+
 // Value tags of the row encoding.
 const (
 	tagNull = iota
@@ -24,7 +45,12 @@ const (
 
 // maxValue bounds one TEXT or BLOB value read from an image or record, so
 // a corrupt length cannot exhaust memory.
-const maxValue = 256 << 20
+const (
+	maxValue            = 256 << 20
+	realValueBytes      = 8
+	imageBufferSize     = 64 << 10
+	imageWriteChunkSize = 32 << 10
+)
 
 // AppendValue appends one encoded value.
 func AppendValue(b []byte, v any) []byte {
@@ -82,7 +108,7 @@ func ValueSize(v any) int {
 	case int64:
 		return 1 + varintLen(x)
 	case float64:
-		return 9
+		return 1 + realValueBytes
 	case string:
 		return 1 + uvarintLen(uint64(len(x))) + len(x)
 	case []byte:
@@ -117,7 +143,9 @@ func uvarintLen(x uint64) int {
 }
 
 func varintLen(x int64) int {
-	ux := uint64(x) << 1
+	// The high bit is discarded by the shift. For a negative value,
+	// complement the shifted bits to produce the zigzag representation.
+	ux := uint64(x&math.MaxInt64) << 1
 	if x < 0 {
 		ux = ^ux
 	}
@@ -134,49 +162,60 @@ type ByteReader interface {
 func ReadValue(r ByteReader) (any, error) {
 	tag, err := r.ReadByte()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("schema: read value tag: %w", err)
 	}
+	var value any
 	switch tag {
 	case tagNull:
-		return nil, nil
+		// The tag carries no value bytes.
 	case tagInt:
-		return binary.ReadVarint(r)
+		integer, readErr := binary.ReadVarint(r)
+		if readErr != nil {
+			return integer, fmt.Errorf("schema: read integer: %w", readErr)
+		}
+		value = integer
 	case tagReal:
-		var b [8]byte
+		var b [realValueBytes]byte
 		if _, err := io.ReadFull(r, b[:]); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("schema: read real value: %w", err)
 		}
-		return math.Float64frombits(binary.BigEndian.Uint64(b[:])), nil
+		value = math.Float64frombits(binary.BigEndian.Uint64(b[:]))
 	case tagText, tagBlob:
-		n, err := binary.ReadUvarint(r)
-		if err != nil {
-			return nil, err
-		}
-		if n > maxValue {
-			return nil, fmt.Errorf("schema: value of %d bytes", n)
-		}
-		if limited, ok := r.(*bytes.Reader); ok && n > uint64(limited.Len()) {
-			return nil, io.ErrUnexpectedEOF
-		}
-		b := make([]byte, n)
-		if _, err := io.ReadFull(r, b); err != nil {
-			return nil, err
-		}
-		if tag == tagText {
-			return string(b), nil
-		}
-		return b, nil
+		return readBytesValue(r, tag)
+	default:
+		return nil, fmt.Errorf("%w %d", errImageValueTag, tag)
 	}
-	return nil, fmt.Errorf("schema: value tag %d", tag)
+	return value, nil
+}
+
+func readBytesValue(r ByteReader, tag byte) (any, error) {
+	n, err := binary.ReadUvarint(r)
+	if err != nil {
+		return nil, fmt.Errorf("schema: read value length: %w", err)
+	}
+	if n > maxValue {
+		return nil, fmt.Errorf("%w %d bytes", errImageValueSize, n)
+	}
+	if limited, ok := r.(*bytes.Reader); ok && int(n) > limited.Len() {
+		return nil, io.ErrUnexpectedEOF
+	}
+	b := make([]byte, n)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return nil, fmt.Errorf("schema: read value bytes: %w", err)
+	}
+	if tag == tagText {
+		return string(b), nil
+	}
+	return b, nil
 }
 
 func readValues(r ByteReader, maxN int) ([]any, error) {
 	n, err := binary.ReadUvarint(r)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("schema: read value count: %w", err)
 	}
-	if n > uint64(maxN) {
-		return nil, fmt.Errorf("schema: %d values", n)
+	if n > math.MaxInt || int(n) > maxN {
+		return nil, fmt.Errorf("schema: %d %w", n, errImageValueCount)
 	}
 	out := make([]any, n)
 	for i := range out {
@@ -189,19 +228,20 @@ func readValues(r ByteReader, maxN int) ([]any, error) {
 
 // ReadRow reads one row of d after its table number t was read; after is
 // nil for a deletion. The values are checked against the table.
-func ReadRow(r ByteReader, d *Desc, t uint64) (key, after []any, err error) {
+func ReadRow(r ByteReader, d *Desc, t uint64) ([]any, []any, error) {
 	if t >= uint64(len(d.Tables)) {
-		return nil, nil, fmt.Errorf("schema: table %d", t)
+		return nil, nil, fmt.Errorf("%w %d", errImageTable, t)
 	}
-	tb := d.T(uint16(t))
+	tb := d.T(uint16(t & math.MaxUint16))
 	op, err := r.ReadByte()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("schema: read row operation: %w", err)
 	}
 	if op > 1 {
-		return nil, nil, fmt.Errorf("schema: row op %d", op)
+		return nil, nil, fmt.Errorf("%w %d", errImageRowOperation, op)
 	}
-	if key, err = readValues(r, len(tb.PK)); err != nil {
+	key, err := readValues(r, len(tb.PK))
+	if err != nil {
 		return nil, nil, err
 	}
 	if err = tb.CheckKey(key); err != nil {
@@ -210,14 +250,15 @@ func ReadRow(r ByteReader, d *Desc, t uint64) (key, after []any, err error) {
 	if op == 0 {
 		return key, nil, nil
 	}
-	if after, err = readValues(r, len(tb.Cols)); err != nil {
+	after, err := readValues(r, len(tb.Cols))
+	if err != nil {
 		return nil, nil, err
 	}
 	if err := tb.Check(after); err != nil {
 		return nil, nil, err
 	}
 	if CompareKeys(tb.Key(after), key) != 0 {
-		return nil, nil, errors.New("schema: row key differs from its columns")
+		return nil, nil, errImageRowKey
 	}
 	return key, after, nil
 }
@@ -231,6 +272,7 @@ const (
 
 	imagePrefixSize = len(ImageMagic) + 4
 	imageEnd        = 0xFF
+	imageTableLimit = imageEnd >> 1 // reserve the end marker
 )
 
 // ImageHeader holds the schema version and the caller's opaque position.
@@ -247,14 +289,14 @@ type PositionFunc func(meta []any) ([]byte, error)
 // AppendImageHeader appends h to b with d's image magic. A nil or empty
 // position encodes as zero bytes.
 func (d *Desc) AppendImageHeader(b []byte, h ImageHeader) []byte {
-	b = appendImagePrefix(b, h.Schema, len(h.Position), d.magic())
+	b = appendImagePrefix(b, h.Schema, uint64(len(h.Position)), d.magic())
 	return append(b, h.Position...)
 }
 
-func appendImagePrefix(b []byte, schemaVersion, positionLen int, magic string) []byte {
+func appendImagePrefix(b []byte, schemaVersion int, positionLen uint64, magic string) []byte {
 	b = append(b, magic...)
-	b = binary.BigEndian.AppendUint32(b, uint32(schemaVersion))
-	return binary.AppendUvarint(b, uint64(positionLen))
+	b = binary.BigEndian.AppendUint32(b, uint32(int64(schemaVersion)&math.MaxUint32))
+	return binary.AppendUvarint(b, positionLen)
 }
 
 // ParseImageHeader reads a header written by AppendImageHeader with d's
@@ -273,14 +315,14 @@ func readImageHeader(r interface {
 		return ImageHeader{}, fmt.Errorf("schema: image header: %w", err)
 	}
 	if string(prefix[:len(ImageMagic)]) != magic {
-		return ImageHeader{}, errors.New("schema: not a store image")
+		return ImageHeader{}, errImageMagic
 	}
 	n, err := binary.ReadUvarint(r)
 	if err != nil {
 		return ImageHeader{}, fmt.Errorf("schema: image position length: %w", err)
 	}
 	if n > math.MaxInt {
-		return ImageHeader{}, errors.New("schema: image position length exceeds int")
+		return ImageHeader{}, errImagePositionLength
 	}
 	hdr := ImageHeader{Schema: int(binary.BigEndian.Uint32(prefix[len(ImageMagic):]))}
 	if n == 0 {
@@ -319,64 +361,82 @@ func ExportImage(ctx context.Context, w io.Writer, position PositionFunc, read f
 // PositionFunc, called with the meta row r reads; its result is written
 // verbatim.
 func WriteImage(w io.Writer, d *Desc, r RTx, position PositionFunc) (Meta, error) {
-	meta := d.ByName("meta")
-	if meta == nil {
-		return Meta{}, errors.New("schema: image requires a meta table")
-	}
-	var metaRow []any
-	if err := r.Range(meta.ID, 0, nil, nil, false, 1, func(row []any) bool { metaRow = row; return false }); err != nil {
-		return Meta{}, err
-	}
-	if metaRow == nil {
-		return Meta{}, errors.New("schema: image of a store without meta")
-	}
-	m := d.MetaOf(metaRow)
-	if m.Schema != d.Schema {
-		return m, fmt.Errorf("schema: image meta schema %d, want %d", m.Schema, d.Schema)
-	}
-	var pos []byte
-	if position != nil {
-		var err error
-		if pos, err = position(metaRow); err != nil {
-			return Meta{}, err
-		}
+	m, pos, metaErr := imageMetadata(d, r, position)
+	if metaErr != nil {
+		return m, metaErr
 	}
 	h := sha256.New()
-	bw := bufio.NewWriterSize(io.MultiWriter(w, h), 64<<10)
-	buf := appendImagePrefix(nil, m.Schema, len(pos), d.magic())
+	bw := bufio.NewWriterSize(io.MultiWriter(w, h), imageBufferSize)
+	buf := appendImagePrefix(nil, m.Schema, uint64(len(pos)), d.magic())
 	if _, err := bw.Write(buf); err != nil {
-		return Meta{}, err
+		return Meta{}, fmt.Errorf("schema: write image header: %w", err)
 	}
 	if _, err := bw.Write(pos); err != nil {
-		return Meta{}, err
+		return Meta{}, fmt.Errorf("schema: write image position: %w", err)
 	}
-	buf = buf[:0]
+	buf, rowsErr := writeImageRows(bw, d, r, buf[:0])
+	if rowsErr != nil {
+		return Meta{}, rowsErr
+	}
+	buf = append(buf, imageEnd)
+	if _, err := bw.Write(buf); err != nil {
+		return Meta{}, fmt.Errorf("schema: write image end: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return Meta{}, fmt.Errorf("schema: flush image: %w", err)
+	}
+	_, err := w.Write(h.Sum(nil))
+	if err != nil {
+		return m, fmt.Errorf("schema: write image checksum: %w", err)
+	}
+	return m, nil
+}
+
+func writeImageRows(bw *bufio.Writer, d *Desc, r RTx, buf []byte) ([]byte, error) {
 	var werr error
 	for i := range d.Tables {
 		t := &d.Tables[i]
 		if err := r.Range(t.ID, 0, nil, nil, false, 0, func(row []any) bool {
 			buf = AppendRow(buf, t.ID, t.Key(row), row)
-			if len(buf) >= 32<<10 {
+			if len(buf) >= imageWriteChunkSize {
 				_, werr = bw.Write(buf)
 				buf = buf[:0]
 			}
 			return werr == nil
 		}); err != nil {
-			return Meta{}, err
+			return nil, fmt.Errorf("schema: scan image table: %w", err)
 		}
 		if werr != nil {
-			return Meta{}, werr
+			return nil, fmt.Errorf("schema: write image rows: %w", werr)
 		}
 	}
-	buf = append(buf, imageEnd)
-	if _, err := bw.Write(buf); err != nil {
-		return Meta{}, err
+	return buf, nil
+}
+
+func imageMetadata(d *Desc, r RTx, position PositionFunc) (Meta, []byte, error) {
+	meta := d.ByName("meta")
+	if meta == nil {
+		return Meta{}, nil, errImageNeedsMetaTable
 	}
-	if err := bw.Flush(); err != nil {
-		return Meta{}, err
+	var metaRow []any
+	if err := r.Range(meta.ID, 0, nil, nil, false, 1, func(row []any) bool { metaRow = row; return false }); err != nil {
+		return Meta{}, nil, fmt.Errorf("schema: read image meta: %w", err)
 	}
-	_, err := w.Write(h.Sum(nil))
-	return m, err
+	if metaRow == nil {
+		return Meta{}, nil, errImageNeedsMetaRow
+	}
+	m := d.MetaOf(metaRow)
+	if m.Schema != d.Schema {
+		return m, nil, fmt.Errorf("%w %d, want %d", errImageMetaSchema, m.Schema, d.Schema)
+	}
+	var pos []byte
+	if position != nil {
+		var err error
+		if pos, err = position(metaRow); err != nil {
+			return Meta{}, nil, err
+		}
+	}
+	return m, pos, nil
 }
 
 // hashReader hashes what it reads until the checksum.
@@ -390,13 +450,25 @@ func (r *hashReader) ReadByte() (byte, error) {
 	if err == nil {
 		r.h.Write([]byte{b})
 	}
-	return b, err
+	if err == io.EOF {
+		return b, io.EOF
+	}
+	if err != nil {
+		return b, fmt.Errorf("schema: read byte: %w", err)
+	}
+	return b, nil
 }
 
 func (r *hashReader) Read(p []byte) (int, error) {
 	n, err := r.br.Read(p)
 	r.h.Write(p[:n])
-	return n, err
+	if err == io.EOF {
+		return n, io.EOF
+	}
+	if err != nil {
+		return n, fmt.Errorf("schema: read candidate: %w", err)
+	}
+	return n, nil
 }
 
 // ImageCheck validates the image header and meta row before an import commits.
@@ -406,73 +478,29 @@ type ImageCheck func(ImageHeader, []any) error
 // in order, and fails at the end when the checksum does not match; a
 // caller stages the rows and keeps them only when ReadImage returns nil.
 func ReadImage(r io.Reader, d *Desc, check ImageCheck, fn func(t uint16, row []any) error) (ImageHeader, error) {
-	hr := &hashReader{br: bufio.NewReaderSize(r, 64<<10), h: sha256.New()}
+	hr := &hashReader{br: bufio.NewReaderSize(r, imageBufferSize), h: sha256.New()}
 	hdr, err := readImageHeader(hr, d.magic())
 	if err != nil {
 		return ImageHeader{}, err
 	}
 	if hdr.Schema != d.Schema {
-		return hdr, fmt.Errorf("schema: image of schema %d, want %d", hdr.Schema, d.Schema)
+		return hdr, fmt.Errorf("%w %d, want %d", errImageSchema, hdr.Schema, d.Schema)
 	}
-	last := -1
-	var lastKey []any
 	meta := d.ByName("meta")
 	if meta == nil {
-		return hdr, errors.New("schema: image requires a meta table")
+		return hdr, errImageNeedsMetaTable
 	}
-	var metaRow []any
-	for {
-		b, err := hr.br.Peek(1)
-		if err != nil {
-			return hdr, fmt.Errorf("schema: image truncated: %w", err)
-		}
-		if b[0] == imageEnd {
-			_, _ = hr.ReadByte()
-			break
-		}
-		t, err := binary.ReadUvarint(hr)
-		if err != nil {
-			return hdr, err
-		}
-		key, after, err := ReadRow(hr, d, t)
-		if err != nil {
-			return hdr, err
-		}
-		if after == nil {
-			return hdr, errors.New("schema: delete in an image")
-		}
-		if int(t) < last || int(t) == last && CompareKeys(lastKey, key) >= 0 {
-			return hdr, errors.New("schema: image rows out of order")
-		}
-		last, lastKey = int(t), key
-		if uint16(t) == meta.ID {
-			metaRow = after
-		}
-		if err := fn(uint16(t), after); err != nil {
-			return hdr, err
-		}
+	metaRow, err := readImageRows(hr, d, meta.ID, fn)
+	if err != nil {
+		return hdr, err
 	}
-	want := hr.h.Sum(nil)
-	got := make([]byte, len(want))
-	if _, err := io.ReadFull(hr.br, got); err != nil {
-		return hdr, fmt.Errorf("schema: image checksum: %w", err)
+	if err := checkImageChecksum(hr); err != nil {
+		return hdr, err
 	}
-	if string(got) != string(want) {
-		return hdr, errors.New("schema: image checksum mismatch")
+	if err := validateImageMeta(d, hdr, metaRow); err != nil {
+		return hdr, err
 	}
-	// The header is what backups and standbys trust before reading the
-	// rows: it must be the meta row it summarizes.
-	if metaRow == nil {
-		return hdr, errors.New("schema: image without a meta row")
-	}
-	inner := d.MetaOf(metaRow)
-	if inner.Schema != hdr.Schema {
-		return hdr, fmt.Errorf("schema: image header schema %d, meta row schema %d", hdr.Schema, inner.Schema)
-	}
-	if _, err := hr.br.Peek(1); !errors.Is(err, io.EOF) {
-		if err == nil {
-			err = errors.New("schema: trailing image bytes")
-		}
+	if err := checkImageEnd(hr); err != nil {
 		return hdr, err
 	}
 	if check != nil {
@@ -481,4 +509,92 @@ func ReadImage(r io.Reader, d *Desc, check ImageCheck, fn func(t uint16, row []a
 		}
 	}
 	return hdr, nil
+}
+
+func validateImageMeta(d *Desc, hdr ImageHeader, metaRow []any) error {
+	// The header is what backups and standbys trust before reading the
+	// rows: it must be the meta row it summarizes.
+	if metaRow == nil {
+		return errImageMissingMeta
+	}
+	inner := d.MetaOf(metaRow)
+	if inner.Schema != hdr.Schema {
+		return fmt.Errorf("%w %d, meta row schema %d", errImageHeaderSchema, hdr.Schema, inner.Schema)
+	}
+	return nil
+}
+
+func checkImageChecksum(hr *hashReader) error {
+	want := hr.h.Sum(nil)
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(hr.br, got); err != nil {
+		return fmt.Errorf("schema: image checksum: %w", err)
+	}
+	if string(got) != string(want) {
+		return errImageChecksum
+	}
+	return nil
+}
+
+func checkImageEnd(hr *hashReader) error {
+	if _, err := hr.br.Peek(1); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errImageTrailingBytes
+		}
+		return err
+	}
+	return nil
+}
+
+func readImageRows(hr *hashReader, d *Desc, metaID uint16, fn func(uint16, []any) error) ([]any, error) {
+	var last uint64
+	var lastKey []any
+	var metaRow []any
+	for {
+		end, err := imageRowsEnd(hr)
+		if err != nil {
+			return nil, err
+		}
+		if end {
+			return metaRow, nil
+		}
+		t, err := binary.ReadUvarint(hr)
+		if err != nil {
+			return nil, fmt.Errorf("schema: read image table number: %w", err)
+		}
+		key, after, err := ReadRow(hr, d, t)
+		if err != nil {
+			return nil, err
+		}
+		if after == nil {
+			return nil, errImageDelete
+		}
+		if !imageRowFollows(last, lastKey, t, key) {
+			return nil, errImageOrder
+		}
+		last, lastKey = t, key
+		table := uint16(t & math.MaxUint16)
+		if table == metaID {
+			metaRow = after
+		}
+		if err := fn(table, after); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func imageRowsEnd(hr *hashReader) (bool, error) {
+	b, err := hr.br.Peek(1)
+	if err != nil {
+		return false, fmt.Errorf("schema: image truncated: %w", err)
+	}
+	if b[0] != imageEnd {
+		return false, nil
+	}
+	_, _ = hr.ReadByte()
+	return true, nil
+}
+
+func imageRowFollows(last uint64, lastKey []any, table uint64, key []any) bool {
+	return lastKey == nil || table > last || (table == last && CompareKeys(lastKey, key) < 0)
 }

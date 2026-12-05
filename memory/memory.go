@@ -19,6 +19,21 @@ import (
 	"github.com/djylb/rowstore/schema"
 )
 
+var (
+	errDropClosed          = errors.New("memory: drop of a closed backend")
+	errDropDuringWrite     = errors.New("memory: drop during a write transaction")
+	errInvalidIndex        = errors.New("index")
+	errInvalidTable        = errors.New("memory: table")
+	errMissingMeta         = errors.New("memory: missing meta table")
+	errNoMigration         = errors.New("memory: no migration from schema")
+	errNotOpen             = errors.New("memory: backend not open")
+	errReplaceDuringWrite  = errors.New("memory: replacement during a write transaction")
+	errSameCandidate       = errors.New("memory: candidate is the target")
+	errSchemaMismatch      = errors.New("memory: data of schema")
+	errTransactionFinished = errors.New("memory: transaction finished")
+	errWriteOpen           = errors.New("memory: write transaction already open")
+)
+
 // Backend is a handle on one in-memory store. Only one handle at a time
 // holds the store open; Open on another handle meets schema.ErrLocked.
 type Backend struct {
@@ -49,7 +64,7 @@ func (*Backend) Candidate() schema.Backend { return New() }
 // transaction of candidate holds, after check and the constraints pass.
 func (b *Backend) InstallCandidate(ctx context.Context, candidate schema.Backend, check func(target, candidate schema.RTx) error) error {
 	if c, ok := candidate.(*Backend); ok && c.data == b.data {
-		return errors.New("memory: candidate is the target")
+		return errSameCandidate
 	}
 	d, release, err := b.beginReplace()
 	if err != nil {
@@ -64,13 +79,13 @@ func (b *Backend) InstallCandidate(ctx context.Context, candidate schema.Backend
 		st = newState(d)
 		return schema.LoadTables(src, tableIDs(d), func(t uint16, row []any) error {
 			if err := ctx.Err(); err != nil {
-				return err
+				return fmt.Errorf("memory: check candidate copy context: %w", err)
 			}
 			st.tables[t].rows[schema.KeyString(d.T(t).Key(row))] = row
 			return nil
 		})
 	}); err != nil {
-		return err
+		return fmt.Errorf("memory: read candidate: %w", err)
 	}
 	return b.publish(ctx, st)
 }
@@ -78,7 +93,7 @@ func (b *Backend) InstallCandidate(ctx context.Context, candidate schema.Backend
 // OfflineRead reads the committed state while no handle holds the store.
 func (b *Backend) OfflineRead(ctx context.Context, _ schema.FS, _ *schema.Desc, fn func(schema.RTx) error) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("memory: check offline read context: %w", err)
 	}
 	b.mu.Lock()
 	if b.locked {
@@ -97,7 +112,7 @@ func (b *Backend) OfflineRead(ctx context.Context, _ schema.FS, _ *schema.Desc, 
 // Finishing without preserve drops a store this call created.
 func (b *Backend) OpenColdTarget(ctx context.Context, _ schema.FS, d *schema.Desc, check func(schema.RTx) error) (func(bool) error, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("memory: check cold target context: %w", err)
 	}
 	b.mu.Lock()
 	created := b.state.Load() == nil
@@ -177,14 +192,14 @@ func (b *Backend) openLocked(d *schema.Desc) (schema.Meta, error) {
 	}
 	meta := d.ByName("meta")
 	if meta == nil {
-		return schema.Meta{}, errors.New("memory: missing meta table")
+		return schema.Meta{}, errMissingMeta
 	}
 	st := b.state.Load()
 	if st == nil {
 		st = newState(d)
 		b.state.Store(st)
 	} else if b.d != nil && b.d.Schema != d.Schema {
-		return schema.Meta{}, fmt.Errorf("memory: data of schema %d, want %d", b.d.Schema, d.Schema)
+		return schema.Meta{}, fmt.Errorf("%w %d, want %d", errSchemaMismatch, b.d.Schema, d.Schema)
 	}
 	b.d, b.open, b.locked = d, true, true
 	m := schema.Meta{}
@@ -210,10 +225,10 @@ func (b *Backend) Drop() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.open {
-		return errors.New("memory: drop of a closed backend")
+		return errDropClosed
 	}
 	if b.writing {
-		return errors.New("memory: drop during a write transaction")
+		return errDropDuringWrite
 	}
 	b.state.Store(nil)
 	b.d = nil
@@ -226,12 +241,12 @@ func (b *Backend) Migrate(_ context.Context, from, to int) error {
 	if from == to {
 		return nil
 	}
-	return fmt.Errorf("memory: no migration from schema %d", from)
+	return fmt.Errorf("%w %d", errNoMigration, from)
 }
 
 func (b *Backend) check() error {
 	if !b.open {
-		return errors.New("memory: backend not open")
+		return errNotOpen
 	}
 	return nil
 }
@@ -243,7 +258,7 @@ type rtx struct {
 
 func (r *rtx) table(t uint16) (*table, bool, error) {
 	if int(t) >= len(r.st.tables) {
-		return nil, false, fmt.Errorf("memory: table %d", t)
+		return nil, false, fmt.Errorf("%w %d", errInvalidTable, t)
 	}
 	if tb, ok := r.dirty[t]; ok {
 		return tb, false, nil
@@ -268,20 +283,10 @@ func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn
 		return err
 	}
 	if int(idx) > len(tb.t.Index) {
-		return fmt.Errorf("memory: %s index %d", tb.t.Name, idx)
+		return fmt.Errorf("memory: %s %w %d", tb.t.Name, errInvalidIndex, idx)
 	}
 	rows := tb.sorted(idx, cache)
-	key := func(i int) []any { return tb.t.IndexKey(idx, rows[i]) }
-	prefix := func(k, b []any) int { return schema.CompareKeys(k[:min(len(b), len(k))], b) }
-	// rows are in index order: the bounds are found by binary search, so a
-	// page costs O(log n + rows) on a committed state.
-	start, end := 0, len(rows)
-	if len(lo) > 0 {
-		start = sort.Search(len(rows), func(i int) bool { return prefix(key(i), lo) >= 0 })
-	}
-	if len(hi) > 0 {
-		end = sort.Search(len(rows), func(i int) bool { return prefix(key(i), hi) > 0 })
-	}
+	start, end := rangeBounds(tb.t, idx, rows, lo, hi)
 	n := 0
 	visit := func(row []any) bool {
 		n++
@@ -301,6 +306,21 @@ func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn
 		}
 	}
 	return nil
+}
+
+func rangeBounds(t *schema.Table, idx uint16, rows [][]any, lo, hi []any) (int, int) {
+	key := func(i int) []any { return t.IndexKey(idx, rows[i]) }
+	prefix := func(k, b []any) int { return schema.CompareKeys(k[:min(len(b), len(k))], b) }
+	// rows are in index order: the bounds are found by binary search, so a
+	// page costs O(log n + rows) on a committed state.
+	start, end := 0, len(rows)
+	if len(lo) > 0 {
+		start = sort.Search(len(rows), func(i int) bool { return prefix(key(i), lo) >= 0 })
+	}
+	if len(hi) > 0 {
+		end = sort.Search(len(rows), func(i int) bool { return prefix(key(i), hi) > 0 })
+	}
+	return start, end
 }
 
 func (b *Backend) readState() (*state, *schema.Desc, error) {
@@ -340,7 +360,7 @@ func (b *Backend) Begin(context.Context) (schema.WTx, error) {
 		return nil, err
 	}
 	if b.writing {
-		return nil, errors.New("memory: write transaction already open")
+		return nil, errWriteOpen
 	}
 	b.writing = true
 	return &wtx{st: b.state.Load(), dirty: map[uint16]*table{}, b: b.data}, nil
@@ -370,7 +390,7 @@ func (w *wtx) Put(t uint16, row []any) error {
 		return err
 	}
 	if err := tb.t.Check(row); err != nil {
-		return err
+		return fmt.Errorf("memory: validate row: %w", err)
 	}
 	k := schema.KeyString(tb.t.Key(row))
 	for i, x := range tb.t.Index {
@@ -409,7 +429,7 @@ func (w *wtx) Delete(t uint16, pk []any) error {
 // new state.
 func (w *wtx) Commit() error {
 	if w.done {
-		return errors.New("memory: transaction finished")
+		return errTransactionFinished
 	}
 	defer w.Rollback()
 	if err := w.checkRefs(); err != nil {
@@ -469,13 +489,17 @@ func (w *wtx) Rollback() {
 // derives the image position from the meta row of the same read.
 func (b *Backend) Export(ctx context.Context, w io.Writer, position schema.PositionFunc) (schema.Meta, error) {
 	if err := ctx.Err(); err != nil {
-		return schema.Meta{}, err
+		return schema.Meta{}, fmt.Errorf("memory: check export context: %w", err)
 	}
 	st, d, err := b.readState()
 	if err != nil {
 		return schema.Meta{}, err
 	}
-	return schema.WriteImage(w, d, &rtx{st: st}, position)
+	meta, err := schema.WriteImage(w, d, &rtx{st: st}, position)
+	if err != nil {
+		return meta, fmt.Errorf("memory: export image: %w", err)
+	}
+	return meta, nil
 }
 
 // Import replaces the state with an image once its checksum verified.
@@ -488,12 +512,12 @@ func (b *Backend) Import(ctx context.Context, r io.Reader, check schema.ImageChe
 	st := newState(d)
 	if _, err := schema.ReadImage(r, d, check, func(t uint16, row []any) error {
 		if err := ctx.Err(); err != nil {
-			return err
+			return fmt.Errorf("memory: check import context: %w", err)
 		}
 		st.tables[t].rows[schema.KeyString(d.T(t).Key(row))] = row
 		return nil
 	}); err != nil {
-		return err
+		return fmt.Errorf("memory: import image: %w", err)
 	}
 	return b.publish(ctx, st)
 }
@@ -506,7 +530,7 @@ func (b *Backend) beginReplace() (*schema.Desc, func(), error) {
 		return nil, nil, err
 	}
 	if b.writing {
-		return nil, nil, errors.New("memory: replacement during a write transaction")
+		return nil, nil, errReplaceDuringWrite
 	}
 	b.writing = true
 	return b.d, func() {
@@ -530,7 +554,7 @@ func (b *Backend) publish(ctx context.Context, st *state) error {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("memory: check replacement context: %w", err)
 	}
 	b.state.Store(st)
 	return nil

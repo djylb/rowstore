@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,14 +15,49 @@ import (
 // A database left with a nonempty WAL (a crashed process) is read with
 // its committed rows, and its files stay byte for byte as they were.
 func TestOfflineReadRecoversPrivately(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	d := storetest.Desc()
-	live := filepath.Join(t.TempDir(), "store.db")
+	const filename = "store.db"
+	liveDir := t.TempDir()
+	live := filepath.Join(liveDir, filename)
 	b := sqlite.File(live, "")
 	if _, err := b.Open(ctx, storetest.OSFS{}, d); err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = b.Close() }()
+	writeOfflineFixture(t, b)
+
+	// Copy the files of the open database, as a crash would leave them.
+	crashedDir := t.TempDir()
+	crashed := filepath.Join(crashedDir, filename)
+	files := copyOfflineFixture(t, liveDir, crashedDir, filename)
+
+	var got []any
+	if err := sqlite.File(crashed, "").OfflineRead(ctx, storetest.OSFS{}, d, func(r schema.RTx) error {
+		row, err := r.Get(storetest.Meta, []any{int64(1)})
+		if err != nil {
+			return fmt.Errorf("sqlite: get row: %w", err)
+		}
+		got = row
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) == 0 || got[2] != int64(5) {
+		t.Fatalf("offline meta row %v", got)
+	}
+	checkOfflineFixture(t, crashedDir, filename, files)
+
+	if _, err := os.Stat(crashed + "-shm"); !os.IsNotExist(err) {
+		t.Fatalf("OfflineRead created a -shm file: %v", err)
+	}
+}
+
+func writeOfflineFixture(t *testing.T, b *sqlite.Backend) {
+	t.Helper()
+	ctx := t.Context()
 	w, err := b.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -32,15 +68,29 @@ func TestOfflineReadRecoversPrivately(t *testing.T) {
 	if err := w.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	// Copy the files of the open database, as a crash would leave them.
-	crashed := filepath.Join(t.TempDir(), "store.db")
+}
+
+func openFixtureRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root
+}
+
+func copyOfflineFixture(t *testing.T, liveDir, crashedDir, filename string) map[string][]byte {
+	t.Helper()
+	live := openFixtureRoot(t, liveDir)
+	crashed := openFixtureRoot(t, crashedDir)
 	files := map[string][]byte{}
 	for _, suffix := range []string{"", "-wal"} {
-		data, err := os.ReadFile(live + suffix)
+		data, err := live.ReadFile(filename + suffix)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(crashed+suffix, data, 0o600); err != nil {
+		if err := crashed.WriteFile(filename+suffix, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		files[suffix] = data
@@ -48,22 +98,15 @@ func TestOfflineReadRecoversPrivately(t *testing.T) {
 	if len(files["-wal"]) == 0 {
 		t.Fatal("the commit left no WAL frames")
 	}
-	var got []any
-	if err := sqlite.File(crashed, "").OfflineRead(ctx, storetest.OSFS{}, d, func(r schema.RTx) (err error) {
-		got, err = r.Get(storetest.Meta, []any{int64(1)})
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(got) == 0 || got[2] != int64(5) {
-		t.Fatalf("offline meta row %v", got)
-	}
+	return files
+}
+
+func checkOfflineFixture(t *testing.T, dir, filename string, files map[string][]byte) {
+	t.Helper()
+	root := openFixtureRoot(t, dir)
 	for suffix, want := range files {
-		if data, err := os.ReadFile(crashed + suffix); err != nil || !bytes.Equal(data, want) {
+		if data, err := root.ReadFile(filename + suffix); err != nil || !bytes.Equal(data, want) {
 			t.Fatalf("%q changed (%v)", suffix, err)
 		}
-	}
-	if _, err := os.Stat(crashed + "-shm"); !os.IsNotExist(err) {
-		t.Fatalf("OfflineRead created a -shm file: %v", err)
 	}
 }
