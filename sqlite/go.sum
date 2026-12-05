@@ -1,5 +1,5 @@
-github.com/djylb/rowstore v0.0.0-20261205053825-b5918e376387 h1:b0+VIcE5SyoAb3mSQm1/+RxGaqH4I4GzV8eXtkLwJYY=
-github.com/djylb/rowstore v0.0.0-20261205053825-b5918e376387/go.mod h1:xEviEr8D0b7vPqbTmMM3inGPbcf62DpxnRkWa6+3AC8=
+github.com/djylb/rowstore v0.0.0-20261205054233-c388c442ea1d h1:cwZxdr66xA07QGCGEnEq5vwISbRc5ZRwjn0ke9Qx1D4=
+github.com/djylb/rowstore v0.0.0-20261205054233-c388c442ea1d/go.mod h1:xEviEr8D0b7vPqbTmMM3inGPbcf62DpxnRkWa6+3AC8=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqfIsZ0qt9OOGHSWfZQ4zvx+WgWs=

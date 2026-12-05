@@ -619,8 +619,9 @@ func (b *Backend) Drop() (err error) {
 	return classify(verr)
 }
 
-// Export writes a consistent image with the optional opaque position.
-func (b *Backend) Export(ctx context.Context, w io.Writer, position []byte) (schema.Meta, error) {
+// Export writes a consistent image; position, when not nil, derives the
+// image position from the meta row of the same read.
+func (b *Backend) Export(ctx context.Context, w io.Writer, position schema.PositionFunc) (schema.Meta, error) {
 	return schema.ExportImage(ctx, w, position, b.Read, func() *schema.Desc { return b.d })
 }
 

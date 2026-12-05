@@ -98,7 +98,7 @@ func TestSQLiteImageRoundTrip(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var image bytes.Buffer
-			meta, err := source.Export(ctx, &image, tc.position)
+			meta, err := source.Export(ctx, &image, func([]any) ([]byte, error) { return tc.position, nil })
 			if err != nil || meta.Schema != 1 {
 				t.Fatalf("export metadata = %+v, error = %v", meta, err)
 			}
@@ -129,7 +129,7 @@ func TestSQLiteImageRoundTrip(t *testing.T) {
 			}
 
 			var restored bytes.Buffer
-			if _, err := target.Export(ctx, &restored, tc.position); err != nil {
+			if _, err := target.Export(ctx, &restored, func([]any) ([]byte, error) { return tc.position, nil }); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(image.Bytes(), restored.Bytes()) {
