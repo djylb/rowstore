@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,7 +37,8 @@ type Config struct {
 	CheckCapture bool
 }
 
-// Migration upgrades the schema from To-1 to To in a SQLite transaction.
+// Migration upgrades the schema to version To from the version before it,
+// in a SQLite transaction.
 // Run must be set. It executes with foreign keys disabled and returns an
 // error to roll the step back and leaves transaction control and the schema
 // version update to the backend.
@@ -63,9 +66,13 @@ type Backend struct {
 	wc    *sql.Conn
 	rdb   *sql.DB
 	stmts map[string]*sql.Stmt
-	sql   []tableSQL
-	c     Config
-	mu    sync.Mutex
+	// tempDir holds an open candidate's database; Close removes it.
+	tempDir string
+	sql     []tableSQL
+	c       Config
+	mu      sync.Mutex
+	// temporary marks a candidate: Open creates a private temporary database.
+	temporary bool
 }
 
 // New returns a backend for c; Open opens it.
@@ -80,7 +87,22 @@ func New(c Config) *Backend {
 	return &Backend{c: c, stmts: map[string]*sql.Stmt{}}
 }
 
-var _ schema.Backend = (*Backend)(nil)
+var _ schema.ColdBackend = (*Backend)(nil)
+
+// Candidate returns a backend whose Open creates a new database in a
+// private temporary directory, removed when it closes. It needs no lock;
+// Open accepts a nil FS for it.
+func (b *Backend) Candidate() schema.Backend {
+	c := New(Config{ReadConns: b.c.ReadConns, CheckCapture: b.c.CheckCapture})
+	c.temporary = true
+	return c
+}
+
+// fileURI escapes path, which may hold literal URI delimiters.
+func fileURI(path string) string {
+	u := url.URL{Path: filepath.ToSlash(path)}
+	return "file:" + u.EscapedPath()
+}
 
 func dsn(path string, read bool) string {
 	q := url.Values{}
@@ -95,7 +117,7 @@ func dsn(path string, read bool) string {
 		q.Add("_pragma", "busy_timeout=5000")
 	}
 	q.Add("_pragma", "foreign_keys=ON")
-	return "file:" + path + "?" + q.Encode()
+	return fileURI(path) + "?" + q.Encode()
 }
 
 // Result codes the backend classifies.
@@ -131,29 +153,55 @@ func classify(err error) error {
 
 // Open locks the file, checks it (version, quick_check) and creates the
 // tables of a new database.
-func (b *Backend) Open(ctx context.Context, fsys schema.FS, d *schema.Desc) (m schema.Meta, err error) {
+func (b *Backend) Open(ctx context.Context, fsys schema.FS, d *schema.Desc) (schema.Meta, error) {
+	if err := b.checkClosed(); err != nil {
+		return schema.Meta{}, err
+	}
+	if b.temporary {
+		dir, err := os.MkdirTemp("", "rowstore-candidate-*")
+		if err != nil {
+			return schema.Meta{}, err
+		}
+		b.tempDir, b.c.Path = dir, filepath.Join(dir, "candidate.db")
+		return b.open(ctx, fsys, d)
+	}
+	if fsys == nil {
+		return schema.Meta{}, errors.New("sqlite: FS is required")
+	}
+	l, err := fsys.Lock(b.c.LockName)
+	if err != nil {
+		return schema.Meta{}, fmt.Errorf("%w: %w", schema.ErrLocked, err)
+	}
+	b.lock = l
+	return b.open(ctx, fsys, d)
+}
+
+func (b *Backend) checkClosed() error {
+	if b.wc != nil {
+		return errors.New("sqlite: backend already open")
+	}
+	return nil
+}
+
+// open opens the database once the caller holds the lock; on error it
+// closes the backend, which releases b.lock.
+func (b *Backend) open(ctx context.Context, fsys schema.FS, d *schema.Desc) (m schema.Meta, err error) {
 	// The driver is selected by build tags; on MIPS it is absent.
 	//goland:noinspection GoBoolExpressions
 	if !driverOK {
 		return m, errors.New("sqlite: driver unavailable on this platform")
 	}
-	if b.c.Path == "" {
-		return m, errors.New("sqlite: Path is required")
-	}
-	if fsys == nil {
-		return m, errors.New("sqlite: FS is required")
-	}
-	l, err := fsys.Lock(b.c.LockName)
-	if err != nil {
-		return m, fmt.Errorf("%w: %w", schema.ErrLocked, err)
-	}
-	b.lock, b.d, b.ctx, b.fs = l, d, context.WithoutCancel(ctx), fsys
+	b.d, b.ctx, b.fs = d, context.WithoutCancel(ctx), fsys
 	defer func() {
 		if err != nil {
 			_ = b.Close()
 			err = fmt.Errorf("sqlite: open %s: %w", b.c.Path, classify(err))
 		}
 	}()
+	if b.c.Path == "" {
+		return m, errors.New("sqlite: Path is required")
+	}
+	b.sql = b.sql[:0]
 	for i := range d.Tables {
 		b.sql = append(b.sql, tableStatements(d.T(uint16(i))))
 	}
@@ -225,6 +273,13 @@ func (b *Backend) create(ctx context.Context) error {
 	return tx.Commit()
 }
 
+// CheckpointIdle makes a best-effort WAL checkpoint while the writer is
+// idle. PASSIVE copies only the frames readers allow and leaves the rest.
+func (b *Backend) CheckpointIdle(ctx context.Context) error {
+	var busy, frames, checkpointed int
+	return b.wc.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &frames, &checkpointed)
+}
+
 // Close checkpoints the WAL, closes the database and unlocks.
 func (b *Backend) Close() error {
 	var err error
@@ -250,6 +305,10 @@ func (b *Backend) Close() error {
 	if b.lock != nil {
 		err = errors.Join(err, b.lock.Close())
 		b.lock = nil
+	}
+	if b.tempDir != "" {
+		err = errors.Join(err, os.RemoveAll(b.tempDir))
+		b.tempDir, b.c.Path = "", ""
 	}
 	return err
 }
@@ -501,7 +560,7 @@ func (w *wtx) Commit() error {
 	}
 	w.done = true
 	// COMMIT and ROLLBACK run on the backend's context, never the
-	// caller's: a cancelled caller must not leave the
+	// caller's: a canceled caller must not leave the
 	// one write connection inside a transaction.
 	_, err := w.b.wc.ExecContext(w.b.ctx, `COMMIT`)
 	if err == nil {
@@ -549,7 +608,7 @@ func (b *Backend) Drop() (err error) {
 	w := tx.(*wtx)
 	defer w.Rollback()
 	for i := range slices.Backward(b.d.Tables) {
-		if _, err := w.q.exec("DROP TABLE IF EXISTS " + b.d.T(uint16(i)).Name); err != nil {
+		if _, err := w.q.exec("DROP TABLE IF EXISTS " + quote(b.d.T(uint16(i)).Name)); err != nil {
 			return classify(err)
 		}
 	}
@@ -569,18 +628,48 @@ func (b *Backend) Export(ctx context.Context, w io.Writer, position []byte) (sch
 // the old rows go, the image's rows come, and only a verified checksum
 // commits.
 func (b *Backend) Import(ctx context.Context, r io.Reader, check schema.ImageCheck) error {
+	return b.replaceRows(ctx, func(w *wtx, put func(uint16, []any) error) error {
+		if err := b.deleteAll(w); err != nil {
+			return err
+		}
+		_, err := schema.ReadImage(r, b.d, check, put)
+		return err
+	})
+}
+
+// InstallCandidate copies every table from one read transaction of
+// candidate into the write transaction Import uses.
+func (b *Backend) InstallCandidate(ctx context.Context, candidate schema.Backend, check func(target, candidate schema.RTx) error) error {
+	if c, ok := candidate.(*Backend); ok && (c == b || c.c.Path == b.c.Path) {
+		return errors.New("sqlite: candidate is the target")
+	}
+	tables := make([]uint16, len(b.d.Tables))
+	for i := range tables {
+		tables[i] = b.d.Tables[i].ID
+	}
+	return b.replaceRows(ctx, func(w *wtx, put func(uint16, []any) error) error {
+		return candidate.Read(ctx, func(src schema.RTx) error {
+			if err := check(w, src); err != nil {
+				return err
+			}
+			if err := b.deleteAll(w); err != nil {
+				return err
+			}
+			return schema.LoadTables(src, tables, put)
+		})
+	})
+}
+
+// replaceRows runs load in one write transaction and commits; load
+// removes the old rows with deleteAll before it puts the new ones.
+func (b *Backend) replaceRows(ctx context.Context, load func(w *wtx, put func(uint16, []any) error) error) error {
 	tx, err := b.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	w := tx.(*wtx)
 	defer w.Rollback()
-	for i := range slices.Backward(b.d.Tables) {
-		if _, err := w.q.exec("DELETE FROM " + b.d.T(uint16(i)).Name); err != nil {
-			return classify(err)
-		}
-	}
-	if _, err := schema.ReadImage(r, b.d, check, func(t uint16, row []any) error {
+	if err := load(w, func(t uint16, row []any) error {
 		_, err := w.q.exec(b.sql[t].put, row...)
 		return classify(err)
 	}); err != nil {
@@ -592,7 +681,25 @@ func (b *Backend) Import(ctx context.Context, r io.Reader, check schema.ImageChe
 		}
 		w.keys = nil
 	}
-	return w.Commit()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := w.Commit(); err != nil {
+		if errors.Is(err, schema.ErrNotCommitted) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", schema.ErrCommitUnknown, err)
+	}
+	return nil
+}
+
+func (b *Backend) deleteAll(w *wtx) error {
+	for i := range slices.Backward(b.d.Tables) {
+		if _, err := w.q.exec("DELETE FROM " + quote(b.d.T(uint16(i)).Name)); err != nil {
+			return classify(err)
+		}
+	}
+	return nil
 }
 
 // Migrate runs the structural migrations from → to, each in its own
@@ -625,7 +732,9 @@ func (b *Backend) Migrate(ctx context.Context, from, to int) error {
 	if _, err := b.wc.ExecContext(ctx, `VACUUM INTO ?`, fmt.Sprintf("%s.pre-%d.db", b.c.Path, from)); err != nil {
 		return err
 	}
-	prunePreMigrate(b.fs, strings.TrimSuffix(b.c.LockName, ".lock"))
+	if b.fs != nil {
+		prunePreMigrate(b.fs, strings.TrimSuffix(b.c.LockName, ".lock"))
+	}
 	for _, m := range steps {
 		if err := b.runMigration(ctx, m); err != nil {
 			return fmt.Errorf("sqlite: migration to %d: %w", m.To, err)
@@ -721,15 +830,15 @@ func (b *Backend) capture(ctx context.Context) error {
 		key := func(row string) string {
 			parts := make([]string, len(t.PK))
 			for j, c := range t.PK {
-				parts[j] = row + "." + t.Cols[c].Name
+				parts[j] = row + "." + quote(t.Cols[c].Name)
 			}
 			return "json_array(" + strings.Join(parts, ",") + ")"
 		}
 		ins := func(row string) string { return fmt.Sprintf("INSERT INTO temp.chg VALUES(%d, %s);", t.ID, key(row)) }
 		qs = append(qs,
-			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS chg_%s_i AFTER INSERT ON main.%s BEGIN %s END", t.Name, t.Name, ins("NEW")),
-			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS chg_%s_u AFTER UPDATE ON main.%s BEGIN %s %s END", t.Name, t.Name, ins("OLD"), ins("NEW")),
-			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS chg_%s_d AFTER DELETE ON main.%s BEGIN %s END", t.Name, t.Name, ins("OLD")))
+			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS %s AFTER INSERT ON main.%s BEGIN %s END", quote("chg_"+t.Name+"_i"), quote(t.Name), ins("NEW")),
+			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS %s AFTER UPDATE ON main.%s BEGIN %s %s END", quote("chg_"+t.Name+"_u"), quote(t.Name), ins("OLD"), ins("NEW")),
+			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS %s AFTER DELETE ON main.%s BEGIN %s END", quote("chg_"+t.Name+"_d"), quote(t.Name), ins("OLD")))
 	}
 	for _, q := range qs {
 		if _, err := b.wc.ExecContext(ctx, q); err != nil {

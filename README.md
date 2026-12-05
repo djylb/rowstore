@@ -1,8 +1,18 @@
 # Rowstore
 
-Rowstore stores typed rows in SQLite. Define tables and ordered indexes in
-`schema`, then use `sqlite` for durable writes, consistent reads, and image
-export and import. The SQLite driver is written in Go.
+Rowstore stores typed rows behind a small backend contract. Define tables
+and ordered indexes in `schema`, then use a backend for durable writes,
+consistent reads, image export and import, and whole-store restores.
+
+| Package | Module | Contents |
+|---|---|---|
+| `schema` | `github.com/djylb/rowstore` | Descriptions, the backend contract, row and image encodings |
+| `memory` | `github.com/djylb/rowstore` | In-memory reference backend for tests and dry runs |
+| `storetest` | `github.com/djylb/rowstore` | Conformance suite for backends |
+| `sqlite` | `github.com/djylb/rowstore/sqlite` | Durable SQLite backend with a pure Go driver |
+
+The root module has no dependencies. Only the `sqlite` module pulls in the
+SQLite driver.
 
 ```sh
 go get github.com/djylb/rowstore/sqlite
@@ -13,6 +23,9 @@ go get github.com/djylb/rowstore/sqlite
 Build a descriptor with `schema.Build`. Table IDs follow the order in the
 descriptor. Column and index positions are zero-based, with index 0
 reserved for the primary key.
+
+Names use ASCII letters, digits, and underscores. Index names are unique
+across all tables.
 
 Include a `meta` table with integer columns `id` and `schema`. Use
 `id` as its primary key. When `Open` reports schema 0, initialize row 1
@@ -90,7 +103,7 @@ can find the copies.
 - Use `Read` for a consistent view. `Get` reads by primary key, and
   `Range` iterates an ordered index between inclusive key bounds.
 - Use `Begin` for the single writer. Defer `Rollback` while preparing
-  the write. A successful `Commit` makes it durable. An error matching
+  changes. A successful `Commit` makes them durable. An error matching
   `schema.ErrNotCommitted` confirms rollback. For any other commit error,
   reopen and inspect the durable state before retrying.
 - Use `Export(ctx, w, position)` to stream a consistent image to an
@@ -103,4 +116,43 @@ can find the copies.
   if your application defines its own eight-byte identifier. Configure
   both endpoints with the same identifier.
 
-Use `go doc` on the `schema` and `sqlite` packages for API details.
+## Restore a whole store
+
+Backends that implement `schema.RestoreBackend` stage a replacement in a
+candidate and install it in one transaction:
+
+```go
+candidate := backend.Candidate()
+if _, err := candidate.Open(ctx, files, desc); err != nil {
+    return err
+}
+defer candidate.Close()
+if err := candidate.Import(ctx, image, nil); err != nil {
+    return err
+}
+err := backend.InstallCandidate(ctx, candidate, func(target, staged schema.RTx) error {
+    // Compare the current and staged meta rows; an error installs nothing.
+    return nil
+})
+```
+
+The SQLite candidate is a database in a private temporary directory that is
+removed when the candidate closes. An error matching `schema.ErrCommitUnknown` from `Import` or
+`InstallCandidate` means the outcome is unknown.
+
+`schema.ColdBackend` works on a stopped store under the backend lock.
+`OfflineRead` reads it without changing its files; SQLite recovers a
+database with a pending journal from a private temporary copy.
+`OpenColdTarget` opens the store, runs a check on its contents, and returns
+`finish`; only its first call acts. Call `InstallCandidate`, then `finish(true)` to keep the result,
+or `finish(false)` to close and remove a store that the call created.
+
+## Test a backend
+
+Run `storetest.Run` with a factory that returns a constructor for one new
+location and the `schema.FS` the backends use. The suite covers locking,
+transactions, ranges, unique and reference constraints, images, and the
+restore interfaces the backend implements. `storetest.OSFS` provides a
+`schema.FS` for operating-system paths.
+
+Use `go doc` on each package for API details.

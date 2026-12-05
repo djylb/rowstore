@@ -1,0 +1,576 @@
+// Package memory is an in-memory backend: ordered tables behind one
+// writer, no dependencies, not durable. It serves as the reference
+// backend for conformance tests and as the backend of tests and dry runs.
+// Its data outlives Close, so a closed backend reopens with the same rows;
+// Handle gives another handle on the same data.
+package memory
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	maps0 "maps"
+	"slices"
+	"sort"
+	"sync"
+	"sync/atomic"
+
+	"github.com/djylb/rowstore/schema"
+)
+
+// Backend is a handle on one in-memory store. Only one handle at a time
+// holds the store open; Open on another handle meets schema.ErrLocked.
+type Backend struct {
+	*data
+	open bool // this handle holds the lock; guarded by data.mu
+}
+
+type data struct {
+	d       *schema.Desc // guarded by mu
+	state   atomic.Pointer[state]
+	mu      sync.Mutex
+	locked  bool // guarded by mu
+	writing bool // guarded by mu
+}
+
+// New returns a handle on a new, empty store.
+func New() *Backend { return &Backend{data: &data{}} }
+
+// Handle returns another handle on b's data.
+func (b *Backend) Handle() *Backend { return &Backend{data: b.data} }
+
+var _ schema.ColdBackend = (*Backend)(nil)
+
+// Candidate returns a handle on a new, empty store.
+func (*Backend) Candidate() schema.Backend { return New() }
+
+// InstallCandidate replaces the state with a copy of what one read
+// transaction of candidate holds, after check and the constraints pass.
+func (b *Backend) InstallCandidate(ctx context.Context, candidate schema.Backend, check func(target, candidate schema.RTx) error) error {
+	if c, ok := candidate.(*Backend); ok && c.data == b.data {
+		return errors.New("memory: candidate is the target")
+	}
+	d, release, err := b.beginReplace()
+	if err != nil {
+		return err
+	}
+	defer release()
+	var st *state
+	if err := candidate.Read(ctx, func(src schema.RTx) error {
+		if err := check(&rtx{st: b.state.Load()}, src); err != nil {
+			return err
+		}
+		st = newState(d)
+		return schema.LoadTables(src, tableIDs(d), func(t uint16, row []any) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			st.tables[t].rows[schema.KeyString(d.T(t).Key(row))] = row
+			return nil
+		})
+	}); err != nil {
+		return err
+	}
+	return b.publish(ctx, st)
+}
+
+// OfflineRead reads the committed state while no handle holds the store.
+func (b *Backend) OfflineRead(ctx context.Context, _ schema.FS, _ *schema.Desc, fn func(schema.RTx) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	if b.locked {
+		b.mu.Unlock()
+		return schema.ErrLocked
+	}
+	st := b.state.Load()
+	b.mu.Unlock()
+	if st == nil {
+		return nil
+	}
+	return fn(&rtx{st: st})
+}
+
+// OpenColdTarget opens the store and runs check on its committed state.
+// Finishing without preserve drops a store this call created.
+func (b *Backend) OpenColdTarget(ctx context.Context, _ schema.FS, d *schema.Desc, check func(schema.RTx) error) (func(bool) error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	created := b.state.Load() == nil
+	_, err := b.openLocked(d)
+	b.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	finish := func(preserve bool) error {
+		once.Do(func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if !b.open {
+				return
+			}
+			if created && !preserve {
+				b.state.Store(nil)
+				b.d = nil
+			}
+			b.open, b.locked = false, false
+		})
+		return nil
+	}
+	if err := b.Read(ctx, check); err != nil {
+		return nil, errors.Join(err, finish(false))
+	}
+	return finish, nil
+}
+
+// state is one committed version; it is never modified once published.
+type state struct{ tables []*table }
+
+type table struct {
+	t    *schema.Table
+	rows map[string][]any
+	once []sync.Once
+	ord  [][][]any // per index, built on first Range
+}
+
+func newTable(t *schema.Table, rows map[string][]any) *table {
+	n := len(t.Index) + 1
+	return &table{t: t, rows: rows, once: make([]sync.Once, n), ord: make([][][]any, n)}
+}
+
+// sorted returns the rows of index idx in index order; cache is false for
+// a table a write transaction is changing.
+func (tb *table) sorted(idx uint16, cache bool) [][]any {
+	build := func() [][]any {
+		out := make([][]any, 0, len(tb.rows))
+		for _, r := range tb.rows {
+			if tb.t.InIndex(idx, r) {
+				out = append(out, r)
+			}
+		}
+		slices.SortFunc(out, func(a, b []any) int { return schema.CompareKeys(tb.t.IndexKey(idx, a), tb.t.IndexKey(idx, b)) })
+		return out
+	}
+	if !cache {
+		return build()
+	}
+	tb.once[idx].Do(func() { tb.ord[idx] = build() })
+	return tb.ord[idx]
+}
+
+// Open takes the backend (one opener at a time) and creates the tables of
+// a new store.
+func (b *Backend) Open(_ context.Context, _ schema.FS, d *schema.Desc) (schema.Meta, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.openLocked(d)
+}
+
+func (b *Backend) openLocked(d *schema.Desc) (schema.Meta, error) {
+	if b.locked {
+		return schema.Meta{}, schema.ErrLocked
+	}
+	meta := d.ByName("meta")
+	if meta == nil {
+		return schema.Meta{}, errors.New("memory: missing meta table")
+	}
+	st := b.state.Load()
+	if st == nil {
+		st = newState(d)
+		b.state.Store(st)
+	} else if b.d != nil && b.d.Schema != d.Schema {
+		return schema.Meta{}, fmt.Errorf("memory: data of schema %d, want %d", b.d.Schema, d.Schema)
+	}
+	b.d, b.open, b.locked = d, true, true
+	m := schema.Meta{}
+	for _, r := range st.tables[meta.ID].rows {
+		m = d.MetaOf(r)
+	}
+	return m, nil
+}
+
+// Close releases the backend; the data stays for the next Open.
+func (b *Backend) Close() error {
+	b.mu.Lock()
+	if b.open {
+		b.open, b.locked = false, false
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+// Drop deletes the data and closes the backend: the next Open finds a
+// new store.
+func (b *Backend) Drop() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.open {
+		return errors.New("memory: drop of a closed backend")
+	}
+	if b.writing {
+		return errors.New("memory: drop during a write transaction")
+	}
+	b.state.Store(nil)
+	b.d = nil
+	b.open, b.locked = false, false
+	return nil
+}
+
+// Migrate supports no older schema (the data never outlives the process).
+func (b *Backend) Migrate(_ context.Context, from, to int) error {
+	if from == to {
+		return nil
+	}
+	return fmt.Errorf("memory: no migration from schema %d", from)
+}
+
+func (b *Backend) check() error {
+	if !b.open {
+		return errors.New("memory: backend not open")
+	}
+	return nil
+}
+
+type rtx struct {
+	st    *state
+	dirty map[uint16]*table
+}
+
+func (r *rtx) table(t uint16) (*table, bool, error) {
+	if int(t) >= len(r.st.tables) {
+		return nil, false, fmt.Errorf("memory: table %d", t)
+	}
+	if tb, ok := r.dirty[t]; ok {
+		return tb, false, nil
+	}
+	return r.st.tables[t], true, nil
+}
+
+func (r *rtx) Get(t uint16, pk []any) ([]any, error) {
+	tb, _, err := r.table(t)
+	if err != nil {
+		return nil, err
+	}
+	if row, ok := tb.rows[schema.KeyString(pk)]; ok {
+		return schema.CloneRow(row), nil
+	}
+	return nil, nil
+}
+
+func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn func([]any) bool) error {
+	tb, cache, err := r.table(t)
+	if err != nil {
+		return err
+	}
+	if int(idx) > len(tb.t.Index) {
+		return fmt.Errorf("memory: %s index %d", tb.t.Name, idx)
+	}
+	rows := tb.sorted(idx, cache)
+	key := func(i int) []any { return tb.t.IndexKey(idx, rows[i]) }
+	prefix := func(k, b []any) int { return schema.CompareKeys(k[:min(len(b), len(k))], b) }
+	// rows are in index order: the bounds are found by binary search, so a
+	// page costs O(log n + rows) on a committed state.
+	start, end := 0, len(rows)
+	if len(lo) > 0 {
+		start = sort.Search(len(rows), func(i int) bool { return prefix(key(i), lo) >= 0 })
+	}
+	if len(hi) > 0 {
+		end = sort.Search(len(rows), func(i int) bool { return prefix(key(i), hi) > 0 })
+	}
+	n := 0
+	visit := func(row []any) bool {
+		n++
+		return fn(schema.CloneRow(row)) && (limit <= 0 || n < limit)
+	}
+	if desc {
+		for i := end - 1; i >= start; i-- {
+			if !visit(rows[i]) {
+				break
+			}
+		}
+		return nil
+	}
+	for i := start; i < end; i++ {
+		if !visit(rows[i]) {
+			break
+		}
+	}
+	return nil
+}
+
+func (b *Backend) readState() (*state, *schema.Desc, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.check(); err != nil {
+		return nil, nil, err
+	}
+	return b.state.Load(), b.d, nil
+}
+
+// Read runs fn on the current committed state.
+func (b *Backend) Read(_ context.Context, fn func(schema.RTx) error) error {
+	st, _, err := b.readState()
+	if err != nil {
+		return err
+	}
+	return fn(&rtx{st: st})
+}
+
+// Load reads tables from the current state.
+func (b *Backend) Load(ctx context.Context, tables []uint16, fn func(uint16, []any) error) error {
+	return b.Read(ctx, func(r schema.RTx) error { return schema.LoadTables(r, tables, fn) })
+}
+
+type wtx struct {
+	rtx
+	b    *data
+	done bool
+}
+
+// Begin starts the write transaction; a second concurrent one is an error.
+func (b *Backend) Begin(context.Context) (schema.WTx, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.check(); err != nil {
+		return nil, err
+	}
+	if b.writing {
+		return nil, errors.New("memory: write transaction already open")
+	}
+	b.writing = true
+	return &wtx{st: b.state.Load(), dirty: map[uint16]*table{}, b: b.data}, nil
+}
+
+func (w *wtx) mutable(t uint16) (*table, error) {
+	tb, _, err := w.table(t)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := w.dirty[t]; !ok {
+		tb = newTable(tb.t, maps(tb.rows))
+		w.dirty[t] = tb
+	}
+	return tb, nil
+}
+
+func maps(m map[string][]any) map[string][]any {
+	out := make(map[string][]any, len(m)+1)
+	maps0.Copy(out, m)
+	return out
+}
+
+func (w *wtx) Put(t uint16, row []any) error {
+	tb, err := w.mutable(t)
+	if err != nil {
+		return err
+	}
+	if err := tb.t.Check(row); err != nil {
+		return err
+	}
+	k := schema.KeyString(tb.t.Key(row))
+	for i, x := range tb.t.Index {
+		if !x.Unique || !tb.t.InIndex(uint16(i+1), row) {
+			continue
+		}
+		for ok, o := range tb.rows {
+			if ok != k && tb.t.InIndex(uint16(i+1), o) && sameCols(x.Cols, row, o) {
+				return fmt.Errorf("memory: %s.%s: %w", tb.t.Name, x.Name, schema.ErrConstraint)
+			}
+		}
+	}
+	tb.rows[k] = schema.CloneRow(row)
+	return nil
+}
+
+func sameCols(cols []int, a, b []any) bool {
+	for _, c := range cols {
+		if schema.Compare(a[c], b[c]) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *wtx) Delete(t uint16, pk []any) error {
+	tb, err := w.mutable(t)
+	if err != nil {
+		return err
+	}
+	delete(tb.rows, schema.KeyString(pk))
+	return nil
+}
+
+// Commit checks the references of the changed tables and publishes the
+// new state.
+func (w *wtx) Commit() error {
+	if w.done {
+		return errors.New("memory: transaction finished")
+	}
+	defer w.Rollback()
+	if err := w.checkRefs(); err != nil {
+		return err
+	}
+	next := &state{tables: slices.Clone(w.st.tables)}
+	for t, tb := range w.dirty {
+		next.tables[t] = newTable(tb.t, tb.rows)
+	}
+	w.b.state.Store(next)
+	return nil
+}
+
+// checkRefs is the foreign key back-up: every reference of a changed
+// table, and every reference to a changed table, names an existing row.
+func (w *wtx) checkRefs() error {
+	d := w.b.d
+	for i := range d.Tables {
+		tb := d.T(uint16(i))
+		_, self := w.dirty[tb.ID]
+		for ci, c := range tb.Cols {
+			if c.Ref == "" {
+				continue
+			}
+			p := d.ByName(c.Ref)
+			// schema.Build validates every foreign-key table name.
+			//goland:noinspection GoMaybeNil
+			if _, pd := w.dirty[p.ID]; !self && !pd {
+				continue
+			}
+			child, _, _ := w.table(tb.ID)
+			parent, _, _ := w.table(p.ID)
+			for _, row := range child.rows {
+				if row[ci] == nil {
+					continue
+				}
+				if _, ok := parent.rows[schema.KeyString([]any{row[ci]})]; !ok {
+					return fmt.Errorf("memory: %s.%s = %v has no %s row: %w", tb.Name, c.Name, row[ci], p.Name, schema.ErrConstraint)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (w *wtx) Rollback() {
+	if w.done {
+		return
+	}
+	w.done = true
+	w.b.mu.Lock()
+	w.b.writing = false
+	w.b.mu.Unlock()
+}
+
+// Export writes the image of the current state with the given position.
+func (b *Backend) Export(ctx context.Context, w io.Writer, position []byte) (schema.Meta, error) {
+	if err := ctx.Err(); err != nil {
+		return schema.Meta{}, err
+	}
+	st, d, err := b.readState()
+	if err != nil {
+		return schema.Meta{}, err
+	}
+	return schema.WriteImage(w, d, &rtx{st: st}, position)
+}
+
+// Import replaces the state with an image once its checksum verified.
+func (b *Backend) Import(ctx context.Context, r io.Reader, check schema.ImageCheck) error {
+	d, release, err := b.beginReplace()
+	if err != nil {
+		return err
+	}
+	defer release()
+	st := newState(d)
+	if _, err := schema.ReadImage(r, d, check, func(t uint16, row []any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		st.tables[t].rows[schema.KeyString(d.T(t).Key(row))] = row
+		return nil
+	}); err != nil {
+		return err
+	}
+	return b.publish(ctx, st)
+}
+
+// beginReplace reserves the writer for a whole-store replacement.
+func (b *Backend) beginReplace() (*schema.Desc, func(), error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.check(); err != nil {
+		return nil, nil, err
+	}
+	if b.writing {
+		return nil, nil, errors.New("memory: replacement during a write transaction")
+	}
+	b.writing = true
+	return b.d, func() {
+		b.mu.Lock()
+		b.writing = false
+		b.mu.Unlock()
+	}, nil
+}
+
+// publish installs a replacement state once the constraints a write
+// transaction keeps hold for it too: unique indexes, then references.
+func (b *Backend) publish(ctx context.Context, st *state) error {
+	all := map[uint16]*table{}
+	for _, tb := range st.tables {
+		if err := tb.checkUnique(); err != nil {
+			return err
+		}
+		all[tb.t.ID] = tb
+	}
+	if err := (&wtx{st: st, dirty: all, b: b.data}).checkRefs(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.state.Store(st)
+	return nil
+}
+
+func newState(d *schema.Desc) *state {
+	st := &state{tables: make([]*table, len(d.Tables))}
+	for i := range d.Tables {
+		st.tables[i] = newTable(&d.Tables[i], map[string][]any{})
+	}
+	return st
+}
+
+func tableIDs(d *schema.Desc) []uint16 {
+	ids := make([]uint16, len(d.Tables))
+	for i := range d.Tables {
+		ids[i] = d.Tables[i].ID
+	}
+	return ids
+}
+
+// checkUnique fails when two rows share a unique index key.
+func (tb *table) checkUnique() error {
+	for i, x := range tb.t.Index {
+		if !x.Unique {
+			continue
+		}
+		seen := make(map[string]struct{}, len(tb.rows))
+		for _, row := range tb.rows {
+			if !tb.t.InIndex(uint16(i+1), row) {
+				continue
+			}
+			var k []byte
+			for _, c := range x.Cols {
+				k = schema.AppendValue(k, row[c])
+			}
+			if _, dup := seen[string(k)]; dup {
+				return fmt.Errorf("memory: %s.%s: %w", tb.t.Name, x.Name, schema.ErrConstraint)
+			}
+			seen[string(k)] = struct{}{}
+		}
+	}
+	return nil
+}

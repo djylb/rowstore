@@ -101,16 +101,33 @@ func (d *Desc) magic() string {
 
 // Build fixes the table numbers (position) and checks the description:
 // names, primary keys, references and that every reference has an index
-// starting with it.
+// starting with it. Names are ASCII letters, digits and underscores, not
+// starting with a digit; index names are unique across all tables, as
+// in SQL databases.
 func Build(schema int, ts []Table) (*Desc, error) {
 	d := &Desc{Schema: schema, Tables: ts, children: map[uint16][]Child{}}
 	if len(ts) >= 127 {
 		return nil, fmt.Errorf("schema: %d tables (image end marker needs < 127)", len(ts))
 	}
 	names := map[string]uint16{}
+	indexes := map[string]bool{}
 	for i := range ts {
 		t := &ts[i]
 		t.ID = uint16(i)
+		if !validName(t.Name) {
+			return nil, fmt.Errorf("schema: table name %q", t.Name)
+		}
+		for _, c := range t.Cols {
+			if !validName(c.Name) {
+				return nil, fmt.Errorf("schema: %s: column name %q", t.Name, c.Name)
+			}
+		}
+		for _, x := range t.Index {
+			if !validName(x.Name) || indexes[x.Name] {
+				return nil, fmt.Errorf("schema: %s: index name %q is invalid or not unique", t.Name, x.Name)
+			}
+			indexes[x.Name] = true
+		}
 		if _, dup := names[t.Name]; dup {
 			return nil, fmt.Errorf("schema: table %s twice", t.Name)
 		}
@@ -159,6 +176,17 @@ func Build(schema int, ts []Table) (*Desc, error) {
 		}
 	}
 	return d, nil
+}
+
+// validName reports whether name is a nonempty run of ASCII letters,
+// digits and underscores that does not start with a digit.
+func validName(name string) bool {
+	for i, r := range name {
+		if r != '_' && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (i == 0 || r < '0' || r > '9') {
+			return false
+		}
+	}
+	return name != ""
 }
 
 // MustBuild is Build for package-level descriptions.

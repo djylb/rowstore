@@ -188,7 +188,7 @@ func readValues(r ByteReader, maxN int) ([]any, error) {
 }
 
 // ReadRow reads one row of d after its table number t was read; after is
-// nil for a delete. The values are checked against the table.
+// nil for a deletion. The values are checked against the table.
 func ReadRow(r ByteReader, d *Desc, t uint64) (key, after []any, err error) {
 	if t >= uint64(len(d.Tables)) {
 		return nil, nil, fmt.Errorf("schema: table %d", t)
@@ -446,7 +446,7 @@ func ReadImage(r io.Reader, d *Desc, check ImageCheck, fn func(t uint16, row []a
 		return hdr, errors.New("schema: image checksum mismatch")
 	}
 	// The header is what backups and standbys trust before reading the
-	// rows: it must be the meta row it summarises.
+	// rows: it must be the meta row it summarizes.
 	if metaRow == nil {
 		return hdr, errors.New("schema: image without a meta row")
 	}

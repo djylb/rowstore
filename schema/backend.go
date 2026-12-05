@@ -36,7 +36,7 @@ type Backend interface {
 	// goroutine owns it); a second one while it is open is an error, not
 	// a wait. ctx bounds only Begin and the statements of the
 	// transaction: Commit and Rollback never depend on it,
-	// so a cancelled caller always leaves the backend writable.
+	// so a canceled caller always leaves the backend writable.
 	Begin(ctx context.Context) (WTx, error)
 	// Read runs fn in one consistent read transaction; reads may run
 	// concurrently with each other and with the writer.
@@ -56,12 +56,50 @@ type Backend interface {
 	Drop() error
 }
 
+// RestoreBackend replaces its contents with a staged copy in one write
+// transaction.
+type RestoreBackend interface {
+	Backend
+	// Candidate returns a new, unopened backend of the same kind for
+	// staging a replacement. It uses neither this backend's location nor
+	// its lock; Open it with the same descriptor, fill it, and pass it to
+	// InstallCandidate. Closing it releases its resources, including any
+	// temporary storage.
+	Candidate() Backend
+	// InstallCandidate atomically replaces every table of the open backend
+	// with the rows of the open candidate. check runs inside the replacing
+	// transaction before any row changes: target reads the current
+	// contents, and candidate is the single read transaction the installed
+	// rows come from. An error from check or from the copy leaves the
+	// contents unchanged and is returned. A commit failure that does not
+	// wrap ErrNotCommitted wraps ErrCommitUnknown.
+	InstallCandidate(ctx context.Context, candidate Backend, check func(target, candidate RTx) error) error
+}
+
+// ColdBackend reads and replaces a stopped store, one that no process has
+// open. Both methods take the backend's lock for as long as they use it.
+type ColdBackend interface {
+	RestoreBackend
+	// OfflineRead runs fn in one read transaction of the stored data
+	// without opening the backend and without changing the stored files;
+	// recovery a durable backend would perform runs on a private copy. fn
+	// is not called when no store or meta table exists.
+	OfflineRead(ctx context.Context, fsys FS, d *Desc, fn func(RTx) error) error
+	// OpenColdTarget opens the backend as Open does, then runs check on
+	// the stored contents in one read transaction. On success the backend
+	// is open for InstallCandidate and the other methods; finish closes
+	// it and, unless preserve is set, removes a store this call created.
+	// Only the first finish call acts; later ones return its result. On
+	// error the backend is already finished without preserving.
+	OpenColdTarget(ctx context.Context, fsys FS, d *Desc, check func(RTx) error) (finish func(preserve bool) error, err error)
+}
+
 // RTx reads. Rows returned belong to the caller.
 type RTx interface {
 	// Get returns the row with primary key pk, nil when none.
 	Get(t uint16, pk []any) ([]any, error)
 	// Range calls fn with the rows of index idx (0 = primary key) whose
-	// key lies within the inclusive prefix bounds lo..hi (InRange), in
+	// key lies within the inclusive prefix bounds lo through hi (InRange), in
 	// index then primary-key order, descending when desc, at most limit
 	// rows (≤ 0: all), until fn returns false.
 	Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn func(row []any) bool) error
@@ -93,11 +131,11 @@ type WTx interface {
 	Delete(t uint16, pk []any) error
 	// Commit makes the writes durable. An error that wraps
 	// ErrNotCommitted means the transaction is rolled back and the
-	// backend takes the next Begin; any other leaves the outcome unknown
+	// backend accepts the next Begin call; any other leaves the outcome unknown
 	// and requires recovery. Commit does not use Begin's context.
 	Commit() error
 	// Rollback ends the transaction without its writes, whatever Begin's
-	// ctx did; the backend then takes the next Begin.
+	// ctx did; the backend then accepts the next Begin call.
 	Rollback()
 }
 
@@ -119,6 +157,10 @@ var (
 	ErrNotCommitted = errors.New("store backend: not committed")
 	// ErrDisk means the medium is full or failing; the engine turns read-only.
 	ErrDisk = errors.New("store backend: disk error")
+	// ErrCommitUnknown means a whole-store replacement (Import,
+	// InstallCandidate) reached Commit but its outcome is unknown: reopen
+	// and inspect the durable state before retrying.
+	ErrCommitUnknown = errors.New("store backend: commit outcome unknown")
 	// ErrLocked means another process holds the store.
 	ErrLocked = errors.New("store backend: in use")
 )

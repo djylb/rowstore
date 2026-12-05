@@ -10,28 +10,28 @@ import (
 )
 
 // tableDDL is the CREATE TABLE of t under name (a rebuild creates it under
-// a temporary name). A single integer key is the rowid; other keys make a
+// a temporary name). A single integer key is the row ID; other keys make a
 // WITHOUT ROWID table. References are deferred, so replayed rows may come
 // in any order within a transaction.
 func tableDDL(t *schema.Table, name string) string {
 	var b strings.Builder
-	b.WriteString("CREATE TABLE " + name + "(")
+	b.WriteString("CREATE TABLE " + quote(name) + "(")
 	rowid := len(t.PK) == 1 && t.Cols[t.PK[0]].Kind == schema.Int
 	for i, c := range t.Cols {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(c.Name + " " + c.Kind.String())
+		b.WriteString(quote(c.Name) + " " + c.Kind.String())
 		if rowid && t.PK[0] == i {
 			b.WriteString(" PRIMARY KEY")
 		} else if !c.Null {
 			b.WriteString(" NOT NULL")
 		}
 		if c.Ref != "" {
-			b.WriteString(" REFERENCES " + c.Ref + " ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED")
+			b.WriteString(" REFERENCES " + quote(c.Ref) + " ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED")
 		}
 		if c.Min != nil {
-			b.WriteString(" CHECK(" + c.Name + " >= " + strconv.FormatInt(*c.Min, 10) + ")")
+			b.WriteString(" CHECK(" + quote(c.Name) + " >= " + strconv.FormatInt(*c.Min, 10) + ")")
 		}
 	}
 	if !rowid {
@@ -45,7 +45,7 @@ func tableDDL(t *schema.Table, name string) string {
 func colList(t *schema.Table, cols []int) string {
 	names := make([]string, len(cols))
 	for i, c := range cols {
-		names[i] = t.Cols[c].Name
+		names[i] = quote(t.Cols[c].Name)
 	}
 	return strings.Join(names, ", ")
 }
@@ -55,13 +55,14 @@ func sparseWhere(t *schema.Table, cols []int) string {
 	parts := make([]string, 0, len(cols))
 	for _, c := range cols {
 		col := t.Cols[c]
+		name := quote(col.Name)
 		switch col.Kind {
 		case schema.Int, schema.Real:
-			parts = append(parts, col.Name+"<>0")
+			parts = append(parts, name+"<>0")
 		case schema.Text:
-			parts = append(parts, col.Name+"<>''")
+			parts = append(parts, name+"<>''")
 		default:
-			parts = append(parts, "length("+col.Name+")>0")
+			parts = append(parts, "length("+name+")>0")
 		}
 	}
 	return strings.Join(parts, " AND ") // NULL fails every comparison
@@ -79,17 +80,21 @@ func indexDDL(t *schema.Table, i int) string {
 	cols := make([]string, len(x.Cols))
 	for j, c := range x.Cols {
 		col := t.Cols[c]
-		cols[j] = col.Name
+		cols[j] = quote(col.Name)
 		if x.Unique && col.Null && !contains(x.Sparse, c) {
-			cols[j] = fmt.Sprintf("ifnull(%s, %s)", col.Name, zeroLit(col.Kind))
+			cols[j] = fmt.Sprintf("ifnull(%s, %s)", cols[j], zeroLit(col.Kind))
 		}
 	}
-	q := fmt.Sprintf("CREATE %s %s ON %s(%s)", kind, x.Name, t.Name, strings.Join(cols, ", "))
+	q := fmt.Sprintf("CREATE %s %s ON %s(%s)", kind, quote(x.Name), quote(t.Name), strings.Join(cols, ", "))
 	if len(x.Sparse) > 0 {
 		q += " WHERE " + sparseWhere(t, x.Sparse)
 	}
 	return q
 }
+
+// quote is the SQL identifier of a name; schema.Build admits only names
+// of letters, digits and underscores, so no escaping is needed.
+func quote(name string) string { return `"` + name + `"` }
 
 func zeroLit(k schema.Kind) string {
 	switch k {
@@ -128,25 +133,26 @@ type tableSQL struct {
 func tableStatements(t *schema.Table) tableSQL {
 	where := make([]string, len(t.PK))
 	for i, c := range t.PK {
-		where[i] = t.Cols[c].Name + "=?"
+		where[i] = quote(t.Cols[c].Name) + "=?"
 	}
 	w := strings.Join(where, " AND ")
 	all := colList(t, allCols(t))
 	var set []string
 	for i, c := range t.Cols {
 		if !contains(t.PK, i) {
-			set = append(set, c.Name+"=excluded."+c.Name)
+			set = append(set, quote(c.Name)+"=excluded."+quote(c.Name))
 		}
 	}
 	conflict := "DO NOTHING"
 	if len(set) > 0 {
 		conflict = "DO UPDATE SET " + strings.Join(set, ", ")
 	}
+	name := quote(t.Name)
 	return tableSQL{
-		get: "SELECT " + all + " FROM " + t.Name + " WHERE " + w,
-		put: "INSERT INTO " + t.Name + "(" + all + ") VALUES(?" + strings.Repeat(", ?", len(t.Cols)-1) + ") ON CONFLICT(" +
+		get: "SELECT " + all + " FROM " + name + " WHERE " + w,
+		put: "INSERT INTO " + name + "(" + all + ") VALUES(?" + strings.Repeat(", ?", len(t.Cols)-1) + ") ON CONFLICT(" +
 			colList(t, t.PK) + ") " + conflict,
-		del: "DELETE FROM " + t.Name + " WHERE " + w,
+		del: "DELETE FROM " + name + " WHERE " + w,
 	}
 }
 
@@ -165,14 +171,14 @@ func rangeSQL(t *schema.Table, idx uint16, eq, nlo, nhi int, desc bool) string {
 	cols := t.IndexCols(idx)
 	var where []string
 	for i := range eq {
-		where = append(where, t.Cols[cols[i]].Name+"=?")
+		where = append(where, quote(t.Cols[cols[i]].Name)+"=?")
 	}
 	bound := func(n int, op string) {
 		if n <= eq {
 			return
 		}
 		if n-eq == 1 {
-			where = append(where, t.Cols[cols[eq]].Name+op+"?")
+			where = append(where, quote(t.Cols[cols[eq]].Name)+op+"?")
 			return
 		}
 		where = append(where, "("+colList(t, cols[eq:n])+")"+op+"("+strings.TrimSuffix(strings.Repeat("?, ", n-eq), ", ")+")")
@@ -196,9 +202,9 @@ func rangeSQL(t *schema.Table, idx uint16, eq, nlo, nhi int, desc bool) string {
 	}
 	ob := make([]string, len(order))
 	for i, c := range order {
-		ob[i] = t.Cols[c].Name + dir
+		ob[i] = quote(t.Cols[c].Name) + dir
 	}
-	q := "SELECT " + colList(t, allCols(t)) + " FROM " + t.Name
+	q := "SELECT " + colList(t, allCols(t)) + " FROM " + quote(t.Name)
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
