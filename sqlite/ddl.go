@@ -77,11 +77,12 @@ func indexDDL(t *schema.Table, i int) string {
 	if x.Unique {
 		kind = "UNIQUE INDEX"
 	}
+	unique := uniqueNull(t, uint16(i))
 	cols := make([]string, len(x.Cols))
 	for j, c := range x.Cols {
 		col := t.Cols[c]
 		cols[j] = quote(col.Name)
-		if x.Unique && col.Null && !contains(x.Sparse, c) {
+		if unique && col.Null && !contains(x.Sparse, c) {
 			cols[j] = fmt.Sprintf("ifnull(%s, %s)", cols[j], zeroLit(col.Kind))
 		}
 	}

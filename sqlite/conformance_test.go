@@ -24,3 +24,18 @@ func TestConformance(t *testing.T) { storetest.Run(t, factory(sqlite.Config{})) 
 func TestConformanceCheckCapture(t *testing.T) {
 	storetest.Run(t, factory(sqlite.Config{CheckCapture: true}))
 }
+
+// Every statement generated for the fixture descriptor uses an index.
+func TestCheckPlans(t *testing.T) {
+	b := sqlite.New(sqlite.Config{Path: filepath.Join(t.TempDir(), "plans.db")})
+	if err := b.CheckPlans(t.Context()); err == nil {
+		t.Fatal("CheckPlans on a closed backend succeeded")
+	}
+	if _, err := b.Open(t.Context(), storetest.OSFS{}, storetest.Desc()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if err := b.CheckPlans(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -158,4 +158,11 @@ transactions, ranges, unique and reference constraints, images, and the
 restore interfaces the backend implements. `storetest.OSFS` provides a
 `schema.FS` for operating-system paths.
 
+To check that your descriptor's indexes cover the SQLite statements the
+backend generates, call `CheckPlans` on an open `sqlite.Backend` in a
+test. It reports each key read, write, delete, and index range whose
+query plan scans, builds an automatic index, or sorts. Ranges on unique
+indexes over nullable, non-sparse columns are skipped, since those
+indexes only enforce uniqueness.
+
 Use `go doc` on each package for API details.
