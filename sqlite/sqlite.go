@@ -756,7 +756,11 @@ func (b *Backend) runMigration(ctx context.Context, m Migration) (err error) {
 			err = e
 		}
 	}()
-	tx, err := b.wc.BeginTx(ctx, nil)
+	// The transaction must not watch ctx: database/sql would roll it back
+	// asynchronously on cancellation, and the deferred foreign_keys=ON
+	// above is a silent no-op while a transaction is still open. Statements
+	// still run on ctx; Rollback below is synchronous.
+	tx, err := b.wc.BeginTx(context.WithoutCancel(ctx), nil)
 	if err != nil {
 		return err
 	}
