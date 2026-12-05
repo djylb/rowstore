@@ -239,9 +239,15 @@ type ImageHeader struct {
 	Schema   int
 }
 
-// AppendImageHeader appends h to b. A nil or empty position encodes as zero bytes.
-func AppendImageHeader(b []byte, h ImageHeader) []byte {
-	b = appendImagePrefix(b, h.Schema, len(h.Position), ImageMagic)
+// PositionFunc derives an image position from the meta row of the read
+// being exported, so the position always describes the exported state.
+// A nil PositionFunc, or a nil or empty result, writes no position.
+type PositionFunc func(meta []any) ([]byte, error)
+
+// AppendImageHeader appends h to b with d's image magic. A nil or empty
+// position encodes as zero bytes.
+func (d *Desc) AppendImageHeader(b []byte, h ImageHeader) []byte {
+	b = appendImagePrefix(b, h.Schema, len(h.Position), d.magic())
 	return append(b, h.Position...)
 }
 
@@ -251,10 +257,11 @@ func appendImagePrefix(b []byte, schemaVersion, positionLen int, magic string) [
 	return binary.AppendUvarint(b, uint64(positionLen))
 }
 
-// ParseImageHeader reads a header written by AppendImageHeader. It accepts
-// trailing bytes and returns a caller-owned position, nil when empty.
-func ParseImageHeader(b []byte) (ImageHeader, error) {
-	return readImageHeader(bytes.NewReader(b), ImageMagic)
+// ParseImageHeader reads a header written by AppendImageHeader with d's
+// image magic. It accepts trailing bytes and returns a caller-owned
+// position, nil when empty.
+func (d *Desc) ParseImageHeader(b []byte) (ImageHeader, error) {
+	return readImageHeader(bytes.NewReader(b), d.magic())
 }
 
 func readImageHeader(r interface {
@@ -297,7 +304,7 @@ func (d *Desc) MetaOf(row []any) Meta {
 
 // ExportImage writes an image within one consistent backend read.
 // The descriptor is taken only after the backend has started the read.
-func ExportImage(ctx context.Context, w io.Writer, position []byte, read func(context.Context, func(RTx) error) error, desc func() *Desc) (Meta, error) {
+func ExportImage(ctx context.Context, w io.Writer, position PositionFunc, read func(context.Context, func(RTx) error) error, desc func() *Desc) (Meta, error) {
 	var m Meta
 	err := read(ctx, func(r RTx) error {
 		var err error
@@ -309,30 +316,38 @@ func ExportImage(ctx context.Context, w io.Writer, position []byte, read func(co
 
 // WriteImage writes the image of what r reads: every table of d in table
 // then key order. The caller supplies one read transaction and an optional
-// opaque position, which is written verbatim.
-func WriteImage(w io.Writer, d *Desc, r RTx, position []byte) (Meta, error) {
+// PositionFunc, called with the meta row r reads; its result is written
+// verbatim.
+func WriteImage(w io.Writer, d *Desc, r RTx, position PositionFunc) (Meta, error) {
 	meta := d.ByName("meta")
 	if meta == nil {
 		return Meta{}, errors.New("schema: image requires a meta table")
 	}
-	var m Meta
-	found := false
-	if err := r.Range(meta.ID, 0, nil, nil, false, 1, func(row []any) bool { m, found = d.MetaOf(row), true; return false }); err != nil {
+	var metaRow []any
+	if err := r.Range(meta.ID, 0, nil, nil, false, 1, func(row []any) bool { metaRow = row; return false }); err != nil {
 		return Meta{}, err
 	}
-	if !found {
+	if metaRow == nil {
 		return Meta{}, errors.New("schema: image of a store without meta")
 	}
+	m := d.MetaOf(metaRow)
 	if m.Schema != d.Schema {
 		return m, fmt.Errorf("schema: image meta schema %d, want %d", m.Schema, d.Schema)
 	}
+	var pos []byte
+	if position != nil {
+		var err error
+		if pos, err = position(metaRow); err != nil {
+			return Meta{}, err
+		}
+	}
 	h := sha256.New()
 	bw := bufio.NewWriterSize(io.MultiWriter(w, h), 64<<10)
-	buf := appendImagePrefix(nil, m.Schema, len(position), d.magic())
+	buf := appendImagePrefix(nil, m.Schema, len(pos), d.magic())
 	if _, err := bw.Write(buf); err != nil {
 		return Meta{}, err
 	}
-	if _, err := bw.Write(position); err != nil {
+	if _, err := bw.Write(pos); err != nil {
 		return Meta{}, err
 	}
 	buf = buf[:0]

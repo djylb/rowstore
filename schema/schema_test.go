@@ -64,7 +64,29 @@ func TestRowSizeMatchesEncoding(t *testing.T) {
 	}
 }
 
+func headerDesc() *schema.Desc {
+	return schema.MustBuild(44, []schema.Table{{Name: "meta", PK: []int{0}, Cols: []schema.Col{
+		{Name: "id", Kind: schema.Int}, {Name: "schema", Kind: schema.Int},
+	}}})
+}
+
+func TestImageHeaderMagic(t *testing.T) {
+	d := headerDesc()
+	custom := d.WithImageMagic([8]byte([]byte("APPIMG01")))
+	b := custom.AppendImageHeader(nil, schema.ImageHeader{Schema: 44})
+	if string(b[:8]) != "APPIMG01" {
+		t.Fatalf("image magic = %q, want APPIMG01", b[:8])
+	}
+	if _, err := custom.ParseImageHeader(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ParseImageHeader(b); err == nil {
+		t.Fatal("default descriptor accepted another image magic")
+	}
+}
+
 func TestImageHeaderRoundTrip(t *testing.T) {
+	d := headerDesc()
 	for _, tc := range []struct {
 		name     string
 		position []byte
@@ -75,11 +97,11 @@ func TestImageHeaderRoundTrip(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hdr := schema.ImageHeader{Schema: 44, Position: tc.position}
-			b := schema.AppendImageHeader(nil, hdr)
+			b := d.AppendImageHeader(nil, hdr)
 			if string(b[:8]) != "ROWIMG01" {
 				t.Fatalf("image magic = %q, want ROWIMG01", b[:8])
 			}
-			got, err := schema.ParseImageHeader(append(b, 0xff))
+			got, err := d.ParseImageHeader(append(b, 0xff))
 			if err != nil || got.Schema != hdr.Schema || !bytes.Equal(got.Position, hdr.Position) {
 				t.Fatalf("ParseImageHeader = %+v, %v", got, err)
 			}
@@ -91,7 +113,8 @@ func TestImageHeaderRoundTrip(t *testing.T) {
 }
 
 func TestParseImageHeaderRejectsDamage(t *testing.T) {
-	hdr := schema.AppendImageHeader(nil, schema.ImageHeader{Schema: 44, Position: []byte{7}})
+	d := headerDesc()
+	hdr := d.AppendImageHeader(nil, schema.ImageHeader{Schema: 44, Position: []byte{7}})
 	prefix := hdr[:len(schema.ImageMagic)+4]
 	for _, tc := range []struct {
 		name string
@@ -107,7 +130,7 @@ func TestParseImageHeaderRejectsDamage(t *testing.T) {
 		{"huge truncated position", binary.AppendUvarint(bytes.Clone(prefix), math.MaxInt)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := schema.ParseImageHeader(tc.data); err == nil {
+			if _, err := d.ParseImageHeader(tc.data); err == nil {
 				t.Fatal("accepted damaged header")
 			}
 		})

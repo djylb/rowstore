@@ -170,9 +170,7 @@ func Reimage(t testing.TB, d *schema.Desc, img []byte, edit func(tb *schema.Tabl
 	if err != nil {
 		t.Fatal(err)
 	}
-	magic := img[:len(schema.ImageMagic)]
-	out := schema.AppendImageHeader(nil, hdr)
-	copy(out, magic)
+	out := d.AppendImageHeader(nil, hdr)
 	for _, r := range rows {
 		tb := d.T(r.table)
 		if cols := edit(tb, r.cols); cols != nil {
@@ -587,15 +585,23 @@ func (s suite) testImage(t *testing.T) {
 	ctx := t.Context()
 	b := s.open(t)
 	fill(t, b, 7, 6)
-	position := []byte("pos-7")
+	var position []byte
+	positionOf := func(meta []any) ([]byte, error) { return fmt.Appendf(nil, "pos-%v", meta[2]), nil }
 	var img bytes.Buffer
-	m, err := b.Export(ctx, &img, position)
+	m, err := b.Export(ctx, &img, func(meta []any) ([]byte, error) {
+		var err error
+		position, err = positionOf(meta)
+		return position, err
+	})
 	if err != nil || m.Schema != s.d.Schema {
 		t.Fatalf("export: %+v %v", m, err)
 	}
 	stop := errors.New("checksum write failed")
-	if _, err := b.Export(ctx, &checksumErrorWriter{err: stop}, position); !errors.Is(err, stop) {
+	if _, err := b.Export(ctx, &checksumErrorWriter{err: stop}, positionOf); !errors.Is(err, stop) {
 		t.Fatalf("checksum write error: %v", err)
+	}
+	if _, err := b.Export(ctx, io.Discard, func([]any) ([]byte, error) { return nil, stop }); !errors.Is(err, stop) {
+		t.Fatalf("position error: %v", err)
 	}
 	// Into the reference backend and into a new backend of this kind.
 	ref := memory.New()
@@ -614,7 +620,7 @@ func (s suite) testImage(t *testing.T) {
 		}
 		SameData(t, s.d, b, other)
 		var again bytes.Buffer
-		if _, err := other.Export(ctx, &again, position); err != nil || !bytes.Equal(again.Bytes(), img.Bytes()) {
+		if _, err := other.Export(ctx, &again, positionOf); err != nil || !bytes.Equal(again.Bytes(), img.Bytes()) {
 			t.Fatalf("re-export differs (%v)", err)
 		}
 	}

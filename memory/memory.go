@@ -465,8 +465,9 @@ func (w *wtx) Rollback() {
 	w.b.mu.Unlock()
 }
 
-// Export writes the image of the current state with the given position.
-func (b *Backend) Export(ctx context.Context, w io.Writer, position []byte) (schema.Meta, error) {
+// Export writes the image of the current state; position, when not nil,
+// derives the image position from the meta row of the same read.
+func (b *Backend) Export(ctx context.Context, w io.Writer, position schema.PositionFunc) (schema.Meta, error) {
 	if err := ctx.Err(); err != nil {
 		return schema.Meta{}, err
 	}

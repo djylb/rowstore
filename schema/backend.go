@@ -41,8 +41,9 @@ type Backend interface {
 	// Read runs fn in one consistent read transaction; reads may run
 	// concurrently with each other and with the writer.
 	Read(ctx context.Context, fn func(RTx) error) error
-	// Export writes a consistent image with the optional opaque position.
-	Export(ctx context.Context, w io.Writer, position []byte) (Meta, error)
+	// Export writes a consistent image. position, when not nil, derives
+	// the image's opaque position from the meta row of the same read.
+	Export(ctx context.Context, w io.Writer, position PositionFunc) (Meta, error)
 	// Import replaces every table with an image atomically, after the
 	// image checksum has been verified.
 	Import(ctx context.Context, r io.Reader, check ImageCheck) error

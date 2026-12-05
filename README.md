@@ -107,14 +107,17 @@ can find the copies.
   `schema.ErrNotCommitted` confirms rollback. For any other commit error,
   reopen and inspect the durable state before retrying.
 - Use `Export(ctx, w, position)` to stream a consistent image to an
-  `io.Writer`. Supply your position as a byte slice, or use `nil` for
-  an empty position. Use `Import` to atomically replace the contents of
+  `io.Writer`. `position` is a `schema.PositionFunc` that receives the
+  meta row of the exported read and returns the position bytes, so the
+  position always matches the exported state; use `nil` for an empty
+  position. Use `Import` to atomically replace the contents of
   a database with an image for the same descriptor. An optional
   `schema.ImageCheck` receives the header (including `Position`) and
   meta row before commit.
 - The default image format identifier is `ROWIMG01`. Use `WithImageMagic`
   if your application defines its own eight-byte identifier. Configure
-  both endpoints with the same identifier.
+  both endpoints with the same identifier. `Desc.AppendImageHeader` and
+  `Desc.ParseImageHeader` use the descriptor's identifier.
 
 ## Restore a whole store
 
