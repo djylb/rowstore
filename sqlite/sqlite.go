@@ -84,7 +84,7 @@ type Backend struct {
 	wdb         *sql.DB
 	wc          *sql.Conn
 	rdb         *sql.DB
-	stmts       map[string]cachedStatement
+	stmts       map[string]*sql.Stmt
 	// tempDir holds an open candidate's database; Close removes it.
 	tempDir string
 	sql     []tableSQL
@@ -103,7 +103,7 @@ func New(c Config) *Backend {
 		c.LockName = c.Path + ".lock"
 	}
 	c.Migrations = slices.Clone(c.Migrations)
-	return &Backend{c: c, stmts: map[string]cachedStatement{}}
+	return &Backend{c: c, stmts: map[string]*sql.Stmt{}}
 }
 
 var _ schema.ColdBackend = (*Backend)(nil)
@@ -332,7 +332,7 @@ func (b *Backend) Close() error {
 	var err error
 	b.mu.Lock()
 	for _, st := range b.stmts {
-		err = errors.Join(err, st.close())
+		err = errors.Join(err, st.Close())
 	}
 	clear(b.stmts)
 	b.mu.Unlock()
@@ -360,15 +360,8 @@ func (b *Backend) Close() error {
 	return err
 }
 
-// cachedStatement keeps ownership of the prepared statement in the backend.
-type cachedStatement struct {
-	query func(context.Context, ...any) (*sql.Rows, error)
-	exec  func(context.Context, ...any) (sql.Result, error)
-	close func() error
-}
-
 // stmt returns the operations for the prepared write-connection statement of q.
-func (b *Backend) stmt(ctx context.Context, q string) (cachedStatement, error) {
+func (b *Backend) stmt(ctx context.Context, q string) (*sql.Stmt, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if st, ok := b.stmts[q]; ok {
@@ -376,11 +369,10 @@ func (b *Backend) stmt(ctx context.Context, q string) (cachedStatement, error) {
 	}
 	st, err := b.wc.PrepareContext(ctx, q) //nolint:sqlclosecheck // cached for the life of the backend; Close closes every cached statement
 	if err != nil {
-		return cachedStatement{}, fmt.Errorf("sqlite: prepare statement: %w", err)
+		return nil, fmt.Errorf("sqlite: prepare statement: %w", err)
 	}
-	cached := cachedStatement{query: st.QueryContext, exec: st.ExecContext, close: st.Close}
-	b.stmts[q] = cached
-	return cached, nil
+	b.stmts[q] = st
+	return st, nil
 }
 
 // queryer binds SQL statements to a transaction and its caller’s context.
@@ -565,7 +557,7 @@ func (b *Backend) queryWrite(ctx context.Context, s string, args ...any) (*sql.R
 	if err != nil {
 		return nil, err
 	}
-	rows, err := st.query(ctx, args...)
+	rows, err := st.QueryContext(ctx, args...)
 	if err != nil {
 		return rows, fmt.Errorf("sqlite: query database: %w", err)
 	}
@@ -577,7 +569,7 @@ func (b *Backend) execWrite(ctx context.Context, s string, args ...any) (sql.Res
 	if err != nil {
 		return nil, err
 	}
-	result, err := st.exec(ctx, args...)
+	result, err := st.ExecContext(ctx, args...)
 	if err != nil {
 		return result, fmt.Errorf("sqlite: execute SQL: %w", err)
 	}

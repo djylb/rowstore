@@ -220,7 +220,11 @@ func checkMigrationForeignKeys(t *testing.T, b *sqlite.Backend, desc *schema.Des
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if err := tx.Put(desc.ByName("child").ID, []any{int64(2)}); err != nil {
+	child := desc.ByName("child")
+	if child == nil {
+		t.Fatal("migrated schema has no child table")
+	}
+	if err := tx.Put(child.ID, []any{int64(2)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); !errors.Is(err, schema.ErrConstraint) {
