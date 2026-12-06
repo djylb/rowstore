@@ -31,6 +31,7 @@ var (
 	errSameCandidate       = errors.New("memory: candidate is the target")
 	errSchemaMismatch      = errors.New("memory: data of schema")
 	errTransactionFinished = errors.New("memory: transaction finished")
+	errMissingRow          = errors.New("memory: missing referenced row")
 	errWriteOpen           = errors.New("memory: write transaction already open")
 )
 
@@ -399,12 +400,22 @@ func (w *wtx) Put(t uint16, row []any) error {
 		}
 		for ok, o := range tb.rows {
 			if ok != k && tb.t.InIndex(uint16(i+1), o) && sameCols(x.Cols, row, o) {
-				return fmt.Errorf("memory: %s.%s: %w", tb.t.Name, x.Name, schema.ErrConstraint)
+				return uniqueError(tb.t, i)
 			}
 		}
 	}
 	tb.rows[k] = schema.CloneRow(row)
 	return nil
+}
+
+// uniqueError reports unique index i of t (Index[i]) violated.
+func uniqueError(t *schema.Table, i int) error {
+	x := t.Index[i]
+	cols := make([]string, len(x.Cols))
+	for j, c := range x.Cols {
+		cols[j] = t.Cols[c].Name
+	}
+	return &schema.ConstraintError{Table: t.Name, Name: x.Name, Columns: cols, Kind: schema.ConstraintUnique}
 }
 
 func sameCols(cols []int, a, b []any) bool {
@@ -467,7 +478,10 @@ func (w *wtx) checkRefs() error {
 					continue
 				}
 				if _, ok := parent.rows[schema.KeyString([]any{row[ci]})]; !ok {
-					return fmt.Errorf("memory: %s.%s = %v has no %s row: %w", tb.Name, c.Name, row[ci], p.Name, schema.ErrConstraint)
+					return &schema.ConstraintError{
+						Err:   fmt.Errorf("%w: %s.%s = %v has no %s row", errMissingRow, tb.Name, c.Name, row[ci], p.Name),
+						Table: tb.Name, Name: c.Name, Columns: []string{c.Name}, Kind: schema.ConstraintReference,
+					}
 				}
 			}
 		}
@@ -592,7 +606,7 @@ func (tb *table) checkUnique() error {
 				k = schema.AppendValue(k, row[c])
 			}
 			if _, dup := seen[string(k)]; dup {
-				return fmt.Errorf("memory: %s.%s: %w", tb.t.Name, x.Name, schema.ErrConstraint)
+				return uniqueError(tb.t, i)
 			}
 			seen[string(k)] = struct{}{}
 		}

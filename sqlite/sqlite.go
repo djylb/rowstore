@@ -154,14 +154,18 @@ const (
 )
 
 // classify wraps driver errors into the schema errors.
-func classify(err error) error {
+func classify(err error) error { return classifyIn(nil, err) }
+
+// classifyIn is classify with the descriptor that names the unique index
+// a constraint error reports by its columns; d may be nil.
+func classifyIn(d *schema.Desc, err error) error {
 	if err == nil {
 		return nil
 	}
 	code := sqliteCode(err)
 	switch code & primaryCodeMask {
 	case codeConstraint:
-		return fmt.Errorf("%w: %w", schema.ErrConstraint, err)
+		return constraintError(d, code, err)
 	case codeFull, codeIOErr:
 		if code == codeIOErrShmSize {
 			return fmt.Errorf("%w: cannot grow the -shm file (disk full?): %w", schema.ErrDisk, err)
@@ -616,7 +620,7 @@ func (w *wtx) Put(t uint16, row []any) error {
 		return fmt.Errorf("sqlite: validate row: %w", err)
 	}
 	if _, err := w.q.exec(w.b.sql[t].put, row...); err != nil {
-		return fmt.Errorf("sqlite: put %s: %w", tb.Name, classify(err))
+		return fmt.Errorf("sqlite: put %s: %w", tb.Name, classifyIn(w.b.d, err))
 	}
 	w.note(t, tb.Key(row))
 	return nil
@@ -656,7 +660,7 @@ func (w *wtx) Commit() error {
 		return nil
 	}
 	code := sqliteCode(err) & primaryCodeMask
-	err = classify(err)
+	err = classifyIn(w.b.d, err)
 	// Whatever COMMIT left (SQLite keeps the transaction open after
 	// BUSY, may or may not after FULL or IOERR), the connection must be
 	// out of it; "no transaction is active" is fine.
@@ -765,7 +769,7 @@ func (b *Backend) replaceRows(ctx context.Context, load func(w *wtx, put func(ui
 	defer w.Rollback()
 	if err := load(w, func(t uint16, row []any) error {
 		_, err := w.q.exec(b.sql[t].put, row...)
-		return classify(err)
+		return classifyIn(b.d, err)
 	}); err != nil {
 		return err
 	}

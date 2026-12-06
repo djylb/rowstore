@@ -3,6 +3,7 @@ package schema_test
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"math"
 	"testing"
 
@@ -151,5 +152,24 @@ func TestParseImageHeaderRejectsDamage(t *testing.T) {
 				t.Fatal("accepted damaged header")
 			}
 		})
+	}
+}
+
+// A value below its column's minimum is a check ConstraintError naming
+// the table and column.
+func TestCheckConstraintError(t *testing.T) {
+	t.Parallel()
+
+	minimum := int64(1)
+	d := schema.MustBuild(1, []schema.Table{{Name: "ports", PK: []int{0}, Cols: []schema.Col{
+		{Name: "id", Kind: schema.Int}, {Name: "port", Kind: schema.Int, Min: &minimum},
+	}}})
+	err := d.T(0).Check([]any{int64(1), int64(0)})
+	ce, ok := errors.AsType[*schema.ConstraintError](err)
+	if !ok || !errors.Is(err, schema.ErrConstraint) || ce.Kind != schema.ConstraintCheck || ce.Table != "ports" || ce.Name != "port" {
+		t.Fatalf("Check = %v (%+v)", err, ce)
+	}
+	if got := ce.Kind.String(); got != "check" {
+		t.Fatalf("kind %q", got)
 	}
 }

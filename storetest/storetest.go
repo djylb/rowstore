@@ -615,10 +615,9 @@ func (s suite) testUnique(t *testing.T) {
 	dupName[2] = ItemRow(1, 1)[2]
 	dupTag := ItemRow(duplicateTagID, 1)
 	dupTag[3] = ItemRow(taggedItemID, 1)[3]
-	for name, row := range map[string][]any{"name": dupName, "tag": dupTag} {
-		if err := write(t.Context(), b, func(w schema.WTx) error { return w.Put(Items, row) }); !errors.Is(err, schema.ErrConstraint) {
-			t.Fatalf("duplicate %s: %v", name, err)
-		}
+	for index, row := range map[string][]any{"item_name": dupName, "item_tag": dupTag} {
+		err := write(t.Context(), b, func(w schema.WTx) error { return w.Put(Items, row) })
+		checkUnique(t, err, index)
 	}
 	// Sparse: rows without a tag do not collide.
 	mustWrite(t, b, func(w schema.WTx) error {
@@ -780,10 +779,33 @@ func (s suite) checkInvalidImageRows(t *testing.T, b, ref schema.Backend, img *b
 	})
 	for name, bad := range map[string][]byte{"duplicate unique key": dupName, "dangling reference": dangling, "no meta row": noMeta} {
 		for _, other := range []schema.Backend{b, ref} {
-			if err := other.Import(ctx, bytes.NewReader(bad), nil); err == nil {
-				t.Fatalf("%s: imported", name)
-			}
+			checkImportError(t, name, other.Import(ctx, bytes.NewReader(bad), nil))
 		}
+	}
+}
+
+// checkImportError wants the import of the invalid image name refused,
+// a broken constraint reported as one.
+func checkImportError(t *testing.T, name string, err error) {
+	t.Helper()
+	switch {
+	case err == nil:
+		t.Fatalf("%s: imported", name)
+	case name == "duplicate unique key":
+		checkUnique(t, err, "item_name")
+	case name == "dangling reference":
+		if ce, ok := errors.AsType[*schema.ConstraintError](err); !ok || ce.Kind != schema.ConstraintReference {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+// checkUnique wants err to report the unique index of items named index.
+func checkUnique(t *testing.T, err error, index string) {
+	t.Helper()
+	ce, ok := errors.AsType[*schema.ConstraintError](err)
+	if !ok || !errors.Is(err, schema.ErrConstraint) || ce.Kind != schema.ConstraintUnique || ce.Table != "items" || ce.Name != index || len(ce.Columns) != 1 {
+		t.Fatalf("duplicate %s: %v (%+v)", index, err, ce)
 	}
 }
 

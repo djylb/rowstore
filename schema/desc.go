@@ -24,6 +24,7 @@ var (
 	errMissingPrimaryKey     = errors.New("has no primary key")
 	errMissingReferenceIndex = errors.New("has no index")
 	errNullValue             = errors.New("NULL in a NOT NULL column")
+	errBelowMin              = errors.New("value below the column minimum")
 	errNullableKey           = errors.New("nullable key column")
 	errTooManyTables         = errors.New("tables (image end marker needs < 127)")
 	errUnknownReference      = errors.New("references")
@@ -344,16 +345,28 @@ func (t *Table) IndexKey(n uint16, row []any) []any {
 }
 
 // Check reports whether row fits the table: column count, storage classes,
-// NULLs and lower bounds (the last wrap ErrConstraint, as a SQL CHECK
-// does).
+// NULLs and lower bounds (the last a [ConstraintError] of kind
+// ConstraintCheck, as a SQL CHECK reports).
 func (t *Table) Check(row []any) error {
 	if len(row) != len(t.Cols) {
 		return fmt.Errorf("schema: %s: %d %w %d columns", t.Name, len(row), errWrongColumnCount, len(t.Cols))
 	}
 	for i, c := range t.Cols {
-		if err := checkVal(c, row[i]); err != nil {
-			return fmt.Errorf("schema: %s.%s: %w", t.Name, c.Name, err)
+		if err := t.checkCol(c, row[i]); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// checkCol checks one value of column c.
+func (t *Table) checkCol(c Col, v any) error {
+	err := checkVal(c, v)
+	if errors.Is(err, errBelowMin) {
+		return &ConstraintError{Err: err, Table: t.Name, Name: c.Name, Columns: []string{c.Name}, Kind: ConstraintCheck}
+	}
+	if err != nil {
+		return fmt.Errorf("schema: %s.%s: %w", t.Name, c.Name, err)
 	}
 	return nil
 }
@@ -364,7 +377,7 @@ func (t *Table) CheckKey(pk []any) error {
 		return fmt.Errorf("schema: %s: %d %w %d", t.Name, len(pk), errWrongKeyCount, len(t.PK))
 	}
 	for i, c := range t.PK {
-		if err := checkVal(t.Cols[c], pk[i]); err != nil {
+		if err := t.checkCol(t.Cols[c], pk[i]); err != nil {
 			return fmt.Errorf("schema: %s key: %w", t.Name, err)
 		}
 	}
@@ -383,7 +396,7 @@ func checkVal(c Col, v any) error {
 		return fmt.Errorf("%T in a %s %w", v, c.Kind, errWrongValueType)
 	}
 	if x, ok := v.(int64); ok && c.Min != nil && x < *c.Min {
-		return fmt.Errorf("%w: %d below %d", ErrConstraint, x, *c.Min)
+		return fmt.Errorf("%w: %d below %d", errBelowMin, x, *c.Min)
 	}
 	return nil
 }
