@@ -557,7 +557,7 @@ func (b *Backend) writeSession(ctx context.Context) writeSession {
 }
 
 func (b *Backend) queryWrite(ctx context.Context, s string, args ...any) (*sql.Rows, error) {
-	st, err := b.stmt(ctx, s)
+	st, err := b.stmt(ctx, s) //nolint:sqlclosecheck // cached statement, owned and closed by Backend.Close
 	if err != nil {
 		return nil, err
 	}
@@ -569,7 +569,7 @@ func (b *Backend) queryWrite(ctx context.Context, s string, args ...any) (*sql.R
 }
 
 func (b *Backend) execWrite(ctx context.Context, s string, args ...any) (sql.Result, error) {
-	st, err := b.stmt(ctx, s)
+	st, err := b.stmt(ctx, s) //nolint:sqlclosecheck // cached statement, owned and closed by Backend.Close
 	if err != nil {
 		return nil, err
 	}
