@@ -252,6 +252,7 @@ func (b *Backend) openDatabase(ctx context.Context, d *schema.Desc) (schema.Meta
 		return m, fmt.Errorf("sqlite: open read database: %w", err)
 	}
 	b.rdb.SetMaxOpenConns(b.c.ReadConns)
+	b.rdb.SetMaxIdleConns(b.c.ReadConns) // database/sql keeps only 2 by default and reopens the rest
 	return m, nil
 }
 
