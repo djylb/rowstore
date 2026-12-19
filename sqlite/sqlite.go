@@ -581,7 +581,7 @@ func (b *Backend) execWrite(ctx context.Context, s string, args ...any) (sql.Res
 }
 
 type wtx struct {
-	keys map[capKey]struct{}
+	keys capKeys
 	rtx
 	done bool
 }
@@ -606,7 +606,7 @@ func (b *Backend) beginWrite(session writeSession) (*wtx, error) {
 	}
 	w := &wtx{b: b, q: session.queryer, write: true}
 	if b.c.CheckCapture {
-		w.keys = map[capKey]struct{}{}
+		w.keys = capKeys{}
 	}
 	return w, nil
 }
@@ -889,55 +889,53 @@ func (b *Backend) runMigration(ctx context.Context, m Migration) (err error) {
 	return nil
 }
 
-// capKey is one changed row as the capture triggers record it.
+// capKey identifies one changed row: its table and schema.KeyString of
+// its primary key.
 type capKey struct {
 	pk string
 	t  uint16
 }
 
+// capKeys maps the changed rows to their primary key values.
+type capKeys map[capKey][]any
+
+// add records the key pk of table t. Negative zero counts as zero, as
+// SQLite stores it.
+func (k capKeys) add(t uint16, pk []any) {
+	pk = slices.Clone(pk)
+	for i, v := range pk {
+		if x, ok := v.(float64); ok && x == 0 {
+			pk[i] = 0.0
+		}
+	}
+	k[capKey{t: t, pk: schema.KeyString(pk)}] = pk
+}
+
 func (w *wtx) note(t uint16, pk []any) {
 	if w.keys != nil {
-		w.keys[capKey{t: t, pk: capPK(pk)}] = struct{}{}
+		w.keys.add(t, pk)
 	}
 }
 
-// capPK formats a key as json_array does.
-func capPK(pk []any) string {
-	parts := make([]string, len(pk))
-	for i, v := range pk {
-		switch x := v.(type) {
-		case string:
-			parts[i] = jsonString(x)
-		default:
-			parts[i] = fmt.Sprint(x)
-		}
+// captureCols lists the capture table's key columns, enough for the
+// widest primary key. They have no declared type, so a key value keeps
+// its storage class.
+func (b *Backend) captureCols() []string {
+	n := 0
+	for i := range b.d.Tables {
+		n = max(n, len(b.d.Tables[i].PK))
 	}
-	return "[" + strings.Join(parts, ",") + "]"
-}
-
-func jsonString(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		switch {
-		case r == '"' || r == '\\':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case r < ' ':
-			b.WriteString(`\u`)
-			const hex = "0123456789abcdef"
-			b.Write([]byte{'0', '0', hex[r>>4], hex[r&0xF]})
-		default:
-			b.WriteRune(r)
-		}
+	cols := make([]string, n)
+	for i := range cols {
+		cols[i] = "k" + strconv.Itoa(i)
 	}
-	b.WriteByte('"')
-	return b.String()
+	return cols
 }
 
 // capture creates the TEMP triggers on every table.
 func (b *Backend) capture(ctx context.Context) error {
-	qs := append(make([]string, 0, 1+3*len(b.d.Tables)), `CREATE TEMP TABLE IF NOT EXISTS chg(t INTEGER NOT NULL, pk TEXT NOT NULL)`)
+	cols := b.captureCols()
+	qs := append(make([]string, 0, 1+3*len(b.d.Tables)), "CREATE TEMP TABLE IF NOT EXISTS chg(t INTEGER NOT NULL, "+strings.Join(cols, ", ")+")")
 	for i := range b.d.Tables {
 		t := &b.d.Tables[i]
 		key := func(row string) string {
@@ -945,9 +943,12 @@ func (b *Backend) capture(ctx context.Context) error {
 			for j, c := range t.PK {
 				parts[j] = row + "." + quote(t.Cols[c].Name)
 			}
-			return "json_array(" + strings.Join(parts, ",") + ")"
+			return strings.Join(parts, ", ")
 		}
-		ins := func(row string) string { return fmt.Sprintf("INSERT INTO temp.chg VALUES(%d, %s);", t.ID, key(row)) }
+		into := strings.Join(cols[:len(t.PK)], ", ")
+		ins := func(row string) string {
+			return fmt.Sprintf("INSERT INTO temp.chg(t, %s) VALUES(%d, %s);", into, t.ID, key(row))
+		}
 		qs = append(qs,
 			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS %s AFTER INSERT ON main.%s BEGIN %s END", quote("chg_"+t.Name+"_i"), quote(t.Name), ins("NEW")),
 			fmt.Sprintf("CREATE TEMP TRIGGER IF NOT EXISTS %s AFTER UPDATE ON main.%s BEGIN %s %s END", quote("chg_"+t.Name+"_u"), quote(t.Name), ins("OLD"), ins("NEW")),
@@ -962,22 +963,27 @@ func (b *Backend) capture(ctx context.Context) error {
 }
 
 // scanCaptured reads the keys of the capture table and closes rows.
-func scanCaptured(rows *sql.Rows) (map[capKey]struct{}, error) {
-	got, err := readCaptured(rows)
+func (b *Backend) scanCaptured(rows *sql.Rows) (capKeys, error) {
+	got, err := b.readCaptured(rows)
 	if closeErr := rows.Close(); err == nil {
 		err = closeErr
 	}
 	return got, err
 }
 
-func readCaptured(rows *sql.Rows) (map[capKey]struct{}, error) {
-	got := map[capKey]struct{}{}
+func (b *Backend) readCaptured(rows *sql.Rows) (capKeys, error) {
+	got := capKeys{}
+	var t uint16
+	vals := make([]any, len(b.captureCols()))
+	ptrs := append(make([]any, 0, 1+len(vals)), &t)
+	for i := range vals {
+		ptrs = append(ptrs, &vals[i])
+	}
 	for rows.Next() {
-		var k capKey
-		if err := rows.Scan(&k.t, &k.pk); err != nil {
+		if err := rows.Scan(ptrs...); err != nil {
 			return nil, fmt.Errorf("sqlite: scan row: %w", err)
 		}
-		got[k] = struct{}{}
+		got.add(t, vals[:len(b.d.T(t).PK)])
 	}
 	if err := rows.Err(); err != nil {
 		return got, fmt.Errorf("sqlite: iterate captured rows: %w", err)
@@ -989,25 +995,25 @@ func readCaptured(rows *sql.Rows) (map[capKey]struct{}, error) {
 // Put and Delete and clears the capture table.
 func (w *wtx) checkCapture() error {
 	q := w.b.maintenance // part of Commit: not the caller's ctx
-	rows, err := q.query(`SELECT DISTINCT t, pk FROM temp.chg`)
+	rows, err := q.query("SELECT t, " + strings.Join(w.b.captureCols(), ", ") + " FROM temp.chg")
 	if err != nil {
 		return err
 	}
-	got, err := scanCaptured(rows)
+	got, err := w.b.scanCaptured(rows)
 	if err != nil {
 		return err
 	}
 	if _, err := q.exec(`DELETE FROM temp.chg`); err != nil {
 		return err
 	}
-	for k := range got {
+	for k, pk := range got {
 		if _, ok := w.keys[k]; !ok {
-			return fmt.Errorf("sqlite: %s %s changed without an engine write (cascade missed): %w", w.b.d.T(k.t).Name, k.pk, schema.ErrConstraint)
+			return fmt.Errorf("sqlite: %s %#v changed without an engine write (cascade missed): %w", w.b.d.T(k.t).Name, pk, schema.ErrConstraint)
 		}
 	}
-	for k := range w.keys {
+	for k, pk := range w.keys {
 		if _, ok := got[k]; !ok {
-			return fmt.Errorf("sqlite: %s %s %w", w.b.d.T(k.t).Name, k.pk, errMissingCapture)
+			return fmt.Errorf("sqlite: %s %#v %w", w.b.d.T(k.t).Name, pk, errMissingCapture)
 		}
 	}
 	return nil
