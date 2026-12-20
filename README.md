@@ -103,7 +103,11 @@ can find the copies.
 - Use `Read` for a consistent view. `Get` reads by primary key, and
   `Range` iterates an ordered index between inclusive key bounds.
 - Use `Begin` for the single writer. Defer `Rollback` while preparing
-  changes. A successful `Commit` makes them durable. An error matching
+  changes. A transaction cannot be reused after `Commit`, `Rollback`, or
+  closing its backend. SQLite invalidates a write transaction and attempts
+  rollback after a statement fails with a disk, memory, or interruption
+  error; inspect that error before starting a new transaction. A successful
+  `Commit` makes the writes durable. An error matching
   `schema.ErrNotCommitted` confirms rollback. For any other commit error,
   reopen and inspect the durable state before retrying.
 - Use `Export(ctx, w, position)` to stream a consistent image to an

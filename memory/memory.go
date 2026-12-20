@@ -43,11 +43,12 @@ type Backend struct {
 }
 
 type data struct {
-	d       *schema.Desc // guarded by mu
-	state   atomic.Pointer[state]
-	mu      sync.Mutex
-	locked  bool // guarded by mu
-	writing bool // guarded by mu
+	d          *schema.Desc // guarded by mu
+	state      atomic.Pointer[state]
+	mu         sync.Mutex
+	locked     bool   // guarded by mu
+	writing    bool   // guarded by mu
+	generation uint64 // changes when the owning handle closes
 }
 
 // New returns a handle on a new, empty store.
@@ -67,14 +68,14 @@ func (b *Backend) InstallCandidate(ctx context.Context, candidate schema.Backend
 	if c, ok := candidate.(*Backend); ok && c.data == b.data {
 		return errSameCandidate
 	}
-	d, release, err := b.beginReplace()
+	d, generation, release, err := b.beginReplace()
 	if err != nil {
 		return err
 	}
 	defer release()
 	var st *state
 	if err := candidate.Read(ctx, func(src schema.RTx) error {
-		if err := check(&rtx{st: b.state.Load()}, src); err != nil {
+		if err := check(&rtx{st: b.state.Load(), ctx: ctx}, src); err != nil {
 			return err
 		}
 		st = newState(d)
@@ -88,7 +89,7 @@ func (b *Backend) InstallCandidate(ctx context.Context, candidate schema.Backend
 	}); err != nil {
 		return fmt.Errorf("memory: read candidate: %w", err)
 	}
-	return b.publish(ctx, st)
+	return b.publish(ctx, st, d, generation)
 }
 
 // OfflineRead reads the committed state while no handle holds the store.
@@ -106,7 +107,7 @@ func (b *Backend) OfflineRead(ctx context.Context, _ schema.FS, _ *schema.Desc, 
 	if st == nil {
 		return nil
 	}
-	return fn(&rtx{st: st})
+	return fn(&rtx{st: st, ctx: ctx})
 }
 
 // OpenColdTarget opens the store and runs check on its committed state.
@@ -118,6 +119,7 @@ func (b *Backend) OpenColdTarget(ctx context.Context, _ schema.FS, d *schema.Des
 	b.mu.Lock()
 	created := b.state.Load() == nil
 	_, err := b.openLocked(d)
+	generation := b.generation
 	b.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -127,7 +129,7 @@ func (b *Backend) OpenColdTarget(ctx context.Context, _ schema.FS, d *schema.Des
 		once.Do(func() {
 			b.mu.Lock()
 			defer b.mu.Unlock()
-			if !b.open {
+			if !b.open || b.generation != generation {
 				return
 			}
 			if created && !preserve {
@@ -135,6 +137,8 @@ func (b *Backend) OpenColdTarget(ctx context.Context, _ schema.FS, d *schema.Des
 				b.d = nil
 			}
 			b.open, b.locked = false, false
+			b.writing = false
+			b.generation++
 		})
 		return nil
 	}
@@ -181,7 +185,10 @@ func (tb *table) sorted(idx uint16, cache bool) [][]any {
 
 // Open takes the backend (one opener at a time) and creates the tables of
 // a new store.
-func (b *Backend) Open(_ context.Context, _ schema.FS, d *schema.Desc) (schema.Meta, error) {
+func (b *Backend) Open(ctx context.Context, _ schema.FS, d *schema.Desc) (schema.Meta, error) {
+	if err := ctx.Err(); err != nil {
+		return schema.Meta{}, fmt.Errorf("memory: check open context: %w", err)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.openLocked(d)
@@ -215,6 +222,8 @@ func (b *Backend) Close() error {
 	b.mu.Lock()
 	if b.open {
 		b.open, b.locked = false, false
+		b.writing = false
+		b.generation++
 	}
 	b.mu.Unlock()
 	return nil
@@ -255,6 +264,16 @@ func (b *Backend) check() error {
 type rtx struct {
 	st    *state
 	dirty map[uint16]*table
+	ctx   context.Context
+}
+
+func (r *rtx) contextError() error {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return fmt.Errorf("memory: check transaction context: %w", err)
+		}
+	}
+	return nil
 }
 
 func (r *rtx) table(t uint16) (*table, bool, error) {
@@ -268,6 +287,9 @@ func (r *rtx) table(t uint16) (*table, bool, error) {
 }
 
 func (r *rtx) Get(t uint16, pk []any) ([]any, error) {
+	if err := r.contextError(); err != nil {
+		return nil, err
+	}
 	tb, _, err := r.table(t)
 	if err != nil {
 		return nil, err
@@ -279,6 +301,9 @@ func (r *rtx) Get(t uint16, pk []any) ([]any, error) {
 }
 
 func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn func([]any) bool) error {
+	if err := r.contextError(); err != nil {
+		return err
+	}
 	tb, cache, err := r.table(t)
 	if err != nil {
 		return err
@@ -289,7 +314,11 @@ func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn
 	rows := tb.sorted(idx, cache)
 	start, end := rangeBounds(tb.t, idx, rows, lo, hi)
 	n := 0
+	var contextErr error
 	visit := func(row []any) bool {
+		if contextErr = r.contextError(); contextErr != nil {
+			return false
+		}
 		n++
 		return fn(schema.CloneRow(row)) && (limit <= 0 || n < limit)
 	}
@@ -299,14 +328,14 @@ func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn
 				break
 			}
 		}
-		return nil
+		return contextErr
 	}
 	for i := start; i < end; i++ {
 		if !visit(rows[i]) {
 			break
 		}
 	}
-	return nil
+	return contextErr
 }
 
 func rangeBounds(t *schema.Table, idx uint16, rows [][]any, lo, hi []any) (int, int) {
@@ -334,12 +363,15 @@ func (b *Backend) readState() (*state, *schema.Desc, error) {
 }
 
 // Read runs fn on the current committed state.
-func (b *Backend) Read(_ context.Context, fn func(schema.RTx) error) error {
+func (b *Backend) Read(ctx context.Context, fn func(schema.RTx) error) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("memory: check read context: %w", err)
+	}
 	st, _, err := b.readState()
 	if err != nil {
 		return err
 	}
-	return fn(&rtx{st: st})
+	return fn(&rtx{st: st, ctx: ctx})
 }
 
 // Load reads tables from the current state.
@@ -349,12 +381,17 @@ func (b *Backend) Load(ctx context.Context, tables []uint16, fn func(uint16, []a
 
 type wtx struct {
 	rtx
-	b    *data
-	done bool
+	b          *data
+	d          *schema.Desc
+	generation uint64
+	done       bool
 }
 
 // Begin starts the write transaction; a second concurrent one is an error.
-func (b *Backend) Begin(context.Context) (schema.WTx, error) {
+func (b *Backend) Begin(ctx context.Context) (schema.WTx, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("memory: check begin context: %w", err)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.check(); err != nil {
@@ -364,7 +401,35 @@ func (b *Backend) Begin(context.Context) (schema.WTx, error) {
 		return nil, errWriteOpen
 	}
 	b.writing = true
-	return &wtx{st: b.state.Load(), dirty: map[uint16]*table{}, b: b.data}, nil
+	return &wtx{st: b.state.Load(), dirty: map[uint16]*table{}, ctx: ctx, b: b.data, d: b.d, generation: b.generation}, nil
+}
+
+// active prevents a finished or superseded transaction from touching its
+// staged maps. Once committed, those maps belong to immutable readers.
+func (w *wtx) active() error {
+	if err := w.contextError(); err != nil {
+		return err
+	}
+	w.b.mu.Lock()
+	defer w.b.mu.Unlock()
+	if w.done || !w.b.locked || w.generation != w.b.generation {
+		return errTransactionFinished
+	}
+	return nil
+}
+
+func (w *wtx) Get(t uint16, pk []any) ([]any, error) {
+	if err := w.active(); err != nil {
+		return nil, err
+	}
+	return w.rtx.Get(t, pk)
+}
+
+func (w *wtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn func([]any) bool) error {
+	if err := w.active(); err != nil {
+		return err
+	}
+	return w.rtx.Range(t, idx, lo, hi, desc, limit, fn)
 }
 
 func (w *wtx) mutable(t uint16) (*table, error) {
@@ -386,6 +451,9 @@ func maps(m map[string][]any) map[string][]any {
 }
 
 func (w *wtx) Put(t uint16, row []any) error {
+	if err := w.active(); err != nil {
+		return err
+	}
 	tb, err := w.mutable(t)
 	if err != nil {
 		return err
@@ -428,6 +496,9 @@ func sameCols(cols []int, a, b []any) bool {
 }
 
 func (w *wtx) Delete(t uint16, pk []any) error {
+	if err := w.active(); err != nil {
+		return err
+	}
 	tb, err := w.mutable(t)
 	if err != nil {
 		return err
@@ -442,7 +513,13 @@ func (w *wtx) Commit() error {
 	if w.done {
 		return errTransactionFinished
 	}
-	defer w.Rollback()
+	w.b.mu.Lock()
+	defer w.b.mu.Unlock()
+	if !w.b.locked || w.generation != w.b.generation {
+		w.done = true
+		return fmt.Errorf("%w: %w", schema.ErrNotCommitted, errTransactionFinished)
+	}
+	defer func() { w.done = true; w.b.writing = false }()
 	if err := w.checkRefs(); err != nil {
 		return err
 	}
@@ -457,7 +534,7 @@ func (w *wtx) Commit() error {
 // checkRefs is the foreign key back-up: every reference of a changed
 // table, and every reference to a changed table, names an existing row.
 func (w *wtx) checkRefs() error {
-	d := w.b.d
+	d := w.d
 	for i := range d.Tables {
 		tb := d.T(uint16(i))
 		_, self := w.dirty[tb.ID]
@@ -495,7 +572,9 @@ func (w *wtx) Rollback() {
 	}
 	w.done = true
 	w.b.mu.Lock()
-	w.b.writing = false
+	if w.generation == w.b.generation {
+		w.b.writing = false
+	}
 	w.b.mu.Unlock()
 }
 
@@ -509,7 +588,7 @@ func (b *Backend) Export(ctx context.Context, w io.Writer, position schema.Posit
 	if err != nil {
 		return schema.Meta{}, err
 	}
-	meta, err := schema.WriteImage(w, d, &rtx{st: st}, position)
+	meta, err := schema.WriteImage(w, d, &rtx{st: st, ctx: ctx}, position)
 	if err != nil {
 		return meta, fmt.Errorf("memory: export image: %w", err)
 	}
@@ -518,7 +597,7 @@ func (b *Backend) Export(ctx context.Context, w io.Writer, position schema.Posit
 
 // Import replaces the state with an image once its checksum verified.
 func (b *Backend) Import(ctx context.Context, r io.Reader, check schema.ImageCheck) error {
-	d, release, err := b.beginReplace()
+	d, generation, release, err := b.beginReplace()
 	if err != nil {
 		return err
 	}
@@ -533,30 +612,33 @@ func (b *Backend) Import(ctx context.Context, r io.Reader, check schema.ImageChe
 	}); err != nil {
 		return fmt.Errorf("memory: import image: %w", err)
 	}
-	return b.publish(ctx, st)
+	return b.publish(ctx, st, d, generation)
 }
 
 // beginReplace reserves the writer for a whole-store replacement.
-func (b *Backend) beginReplace() (*schema.Desc, func(), error) {
+func (b *Backend) beginReplace() (*schema.Desc, uint64, func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.check(); err != nil {
-		return nil, nil, err
+		return nil, 0, nil, err
 	}
 	if b.writing {
-		return nil, nil, errReplaceDuringWrite
+		return nil, 0, nil, errReplaceDuringWrite
 	}
 	b.writing = true
-	return b.d, func() {
+	generation := b.generation
+	return b.d, generation, func() {
 		b.mu.Lock()
-		b.writing = false
+		if b.generation == generation {
+			b.writing = false
+		}
 		b.mu.Unlock()
 	}, nil
 }
 
 // publish installs a replacement state once the constraints a write
 // transaction keeps hold for it too: unique indexes, then references.
-func (b *Backend) publish(ctx context.Context, st *state) error {
+func (b *Backend) publish(ctx context.Context, st *state, d *schema.Desc, generation uint64) error {
 	all := map[uint16]*table{}
 	for _, tb := range st.tables {
 		if err := tb.checkUnique(); err != nil {
@@ -564,11 +646,16 @@ func (b *Backend) publish(ctx context.Context, st *state) error {
 		}
 		all[tb.t.ID] = tb
 	}
-	if err := (&wtx{st: st, dirty: all, b: b.data}).checkRefs(); err != nil {
+	if err := (&wtx{st: st, dirty: all, b: b.data, d: d}).checkRefs(); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("memory: check replacement context: %w", err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.open || b.generation != generation {
+		return fmt.Errorf("%w: %w", schema.ErrNotCommitted, errTransactionFinished)
 	}
 	b.state.Store(st)
 	return nil

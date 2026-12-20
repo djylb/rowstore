@@ -83,7 +83,7 @@ func indexDDL(t *schema.Table, i int) string {
 		col := t.Cols[c]
 		cols[j] = quote(col.Name)
 		if unique && col.Null && !contains(x.Sparse, c) {
-			cols[j] = fmt.Sprintf("ifnull(%s, %s)", cols[j], zeroLit(col.Kind))
+			cols[j] = fmt.Sprintf("(%s IS NOT NULL), ifnull(%s, %s)", cols[j], cols[j], zeroLit(col.Kind))
 		}
 	}
 	q := fmt.Sprintf("CREATE %s %s ON %s(%s)", kind, quote(x.Name), quote(t.Name), strings.Join(cols, ", "))

@@ -67,7 +67,7 @@ func readOfflineDB(ctx context.Context, path string, private bool, d *schema.Des
 	for i := range d.Tables {
 		reader.sql[i] = tableStatements(&d.Tables[i])
 	}
-	return fn(&rtx{b: reader, q: readQueryer(ctx, tx)})
+	return fn(&rtx{b: reader, d: d, sql: reader.sql, q: readQueryer(ctx, tx)})
 }
 
 // OpenColdTarget opens the database under the backend lock and checks it.

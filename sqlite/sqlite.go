@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/djylb/rowstore/schema"
 )
@@ -35,6 +36,7 @@ var (
 	errQuickCheck           = errors.New("sqlite: quick_check")
 	errSameCandidate        = errors.New("sqlite: candidate is the target")
 	errTransactionFinished  = errors.New("sqlite: transaction finished")
+	errWriteOpen            = errors.New("sqlite: write transaction already open")
 )
 
 // Config configures a backend.
@@ -86,10 +88,13 @@ type Backend struct {
 	rdb         *sql.DB
 	stmts       map[string]*sql.Stmt
 	// tempDir holds an open candidate's database; Close removes it.
-	tempDir string
-	sql     []tableSQL
-	c       Config
-	mu      sync.Mutex
+	tempDir    string
+	sql        []tableSQL
+	c          Config
+	mu         sync.Mutex
+	life       sync.RWMutex
+	writing    atomic.Bool
+	generation uint64 // guarded by life; invalidates handles across Close
 	// temporary marks a candidate: Open creates a private temporary database.
 	temporary bool
 }
@@ -144,6 +149,8 @@ const (
 	primaryCodeMask = 0xff
 	codeBusy        = 5
 	codeLocked      = 6
+	codeNoMem       = 7
+	codeInterrupt   = 9
 	codeIOErr       = 10
 	codeFull        = 13
 	codeConstraint  = 19
@@ -178,6 +185,11 @@ func classifyIn(d *schema.Desc, err error) error {
 // Open locks the file, checks it (version, quick_check) and creates the
 // tables of a new database.
 func (b *Backend) Open(ctx context.Context, fsys schema.FS, d *schema.Desc) (schema.Meta, error) {
+	if !driverOK {
+		return schema.Meta{}, errDriverUnavailable
+	}
+	b.life.Lock()
+	defer b.life.Unlock()
 	if err := b.checkClosed(); err != nil {
 		return schema.Meta{}, err
 	}
@@ -219,7 +231,7 @@ func (b *Backend) open(ctx context.Context, fsys schema.FS, d *schema.Desc) (sch
 	b.maintenance = b.writeSession(context.WithoutCancel(ctx))
 	m, err := b.openDatabase(ctx, d)
 	if err != nil {
-		_ = b.Close()
+		_ = b.closeLocked()
 		return m, fmt.Errorf("sqlite: open %s: %w", b.c.Path, classify(err))
 	}
 	return m, nil
@@ -231,7 +243,7 @@ func (b *Backend) openDatabase(ctx context.Context, d *schema.Desc) (schema.Meta
 	if b.c.Path == "" {
 		return m, errMissingPath
 	}
-	b.sql = b.sql[:0]
+	b.sql = make([]tableSQL, 0, len(d.Tables))
 	for i := range d.Tables {
 		b.sql = append(b.sql, tableStatements(&d.Tables[i]))
 	}
@@ -325,6 +337,11 @@ func (b *Backend) create(ctx context.Context) error {
 // CheckpointIdle makes a best-effort WAL checkpoint while the writer is
 // idle. PASSIVE copies only the frames readers allow and leaves the rest.
 func (b *Backend) CheckpointIdle(ctx context.Context) error {
+	b.life.RLock()
+	defer b.life.RUnlock()
+	if b.wc == nil {
+		return errNotOpen
+	}
 	var busy, frames, checkpointed int
 	if err := b.wc.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &frames, &checkpointed); err != nil {
 		return fmt.Errorf("sqlite: checkpoint WAL: %w", err)
@@ -334,6 +351,14 @@ func (b *Backend) CheckpointIdle(ctx context.Context) error {
 
 // Close checkpoints the WAL, closes the database and unlocks.
 func (b *Backend) Close() error {
+	b.life.Lock()
+	defer b.life.Unlock()
+	return b.closeLocked()
+}
+
+func (b *Backend) closeLocked() error {
+	b.generation++
+	b.writing.Store(false)
 	var err error
 	b.mu.Lock()
 	for _, st := range b.stmts {
@@ -388,15 +413,17 @@ type queryer struct {
 
 type rtx struct {
 	b     *Backend
+	d     *schema.Desc
+	sql   []tableSQL
 	q     queryer
 	write bool
 }
 
 func (r *rtx) table(t uint16) (*schema.Table, error) {
-	if int(t) >= len(r.b.d.Tables) {
+	if int(t) >= len(r.d.Tables) {
 		return nil, fmt.Errorf("%w %d", errInvalidTable, t)
 	}
-	return r.b.d.T(t), nil
+	return r.d.T(t), nil
 }
 
 func (r *rtx) scan(t *schema.Table, rows *sql.Rows) ([]any, error) {
@@ -423,7 +450,7 @@ func (r *rtx) Get(t uint16, pk []any) ([]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := r.q.query(r.b.sql[t].get, pk...)
+	rows, err := r.q.query(r.sql[t].get, pk...)
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -435,19 +462,9 @@ func (r *rtx) Get(t uint16, pk []any) ([]any, error) {
 }
 
 func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn func([]any) bool) error {
-	tb, err := r.table(t)
+	tb, rows, err := r.rangeRows(t, idx, lo, hi, desc, limit)
 	if err != nil {
 		return err
-	}
-	cols := tb.IndexCols(idx)
-	if int(idx) > len(tb.Index) || len(lo) > len(cols) || len(hi) > len(cols) {
-		return fmt.Errorf("sqlite: %s: index %d %w", tb.Name, idx, errInvalidIndexBounds)
-	}
-	eq := commonPrefix(lo, hi)
-	args := rangeArgs(lo, hi, eq, limit)
-	rows, err := r.q.query(rangeSQL(tb, idx, eq, len(lo), len(hi), desc), args...)
-	if err != nil {
-		return classify(err)
 	}
 	defer func() { _ = rows.Close() }()
 	if r.write {
@@ -463,6 +480,31 @@ func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn
 		}
 	}
 	return classify(rows.Err())
+}
+
+func (r *rtx) rangeRows(t uint16, idx uint16, lo, hi []any, desc bool, limit int) (*schema.Table, *sql.Rows, error) {
+	tb, err := r.table(t)
+	if err != nil {
+		return nil, nil, err
+	}
+	if int(idx) > len(tb.Index) {
+		return nil, nil, fmt.Errorf("sqlite: %s: index %d %w", tb.Name, idx, errInvalidIndexBounds)
+	}
+	cols := tb.IndexCols(idx)
+	if len(lo) > len(cols) || len(hi) > len(cols) {
+		return nil, nil, fmt.Errorf("sqlite: %s: index %d %w", tb.Name, idx, errInvalidIndexBounds)
+	}
+	eq := commonPrefix(lo, hi)
+	args := rangeArgs(lo, hi, eq, limit)
+	query := rangeSQL(tb, idx, eq, len(lo), len(hi), desc)
+	if nullableBounds(tb, idx, lo, hi) {
+		query, args = nullableRangeSQL(tb, idx, lo, hi, desc, limit)
+	}
+	rows, err := r.q.query(query, args...)
+	if err != nil {
+		return nil, nil, classify(err)
+	}
+	return tb, rows, nil
 }
 
 func commonPrefix(lo, hi []any) int {
@@ -484,17 +526,9 @@ func rangeArgs(lo, hi []any, eq, limit int) []any {
 }
 
 func (r *rtx) visitWriteRows(tb *schema.Table, rows *sql.Rows, fn func([]any) bool) error {
-	// fn may read or write on the one write connection: collect first.
-	var all [][]any
-	for rows.Next() {
-		row, err := r.scan(tb, rows)
-		if err != nil {
-			return err
-		}
-		all = append(all, row)
-	}
-	if err := rows.Close(); err != nil {
-		return classify(err)
+	all, err := r.collectWriteRows(tb, rows)
+	if err != nil {
+		return err
 	}
 	for _, row := range all {
 		if !fn(row) {
@@ -502,6 +536,26 @@ func (r *rtx) visitWriteRows(tb *schema.Table, rows *sql.Rows, fn func([]any) bo
 		}
 	}
 	return nil
+}
+
+func (r *rtx) collectWriteRows(tb *schema.Table, rows *sql.Rows) ([][]any, error) {
+	// fn may read or write on the one write connection: collect first.
+	defer func() { _ = rows.Close() }()
+	var all [][]any
+	for rows.Next() {
+		row, err := r.scan(tb, rows)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, classify(err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, classify(err)
+	}
+	return all, nil
 }
 
 func readQueryer(ctx context.Context, tx *sql.Tx) queryer {
@@ -518,12 +572,19 @@ func readQueryer(ctx context.Context, tx *sql.Tx) queryer {
 
 // Read runs fn in one read transaction (a WAL snapshot).
 func (b *Backend) Read(ctx context.Context, fn func(schema.RTx) error) error {
-	tx, err := b.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	b.life.RLock()
+	if b.rdb == nil {
+		b.life.RUnlock()
+		return errNotOpen
+	}
+	pool, d, statements := b.rdb, b.d, b.sql
+	b.life.RUnlock()
+	tx, err := pool.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return classify(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	return fn(&rtx{b: b, q: readQueryer(ctx, tx)})
+	return fn(&rtx{b: b, d: d, sql: statements, q: readQueryer(ctx, tx)})
 }
 
 // Load reads tables in one read transaction.
@@ -584,7 +645,9 @@ func (b *Backend) execWrite(ctx context.Context, s string, args ...any) (sql.Res
 type wtx struct {
 	keys capKeys
 	rtx
-	done bool
+	done       bool
+	generation uint64
+	failure    error
 }
 
 // Begin starts BEGIN IMMEDIATE on the write connection.
@@ -597,7 +660,16 @@ func (b *Backend) Begin(ctx context.Context) (schema.WTx, error) {
 }
 
 func (b *Backend) beginWrite(session writeSession) (*wtx, error) {
+	b.life.RLock()
+	defer b.life.RUnlock()
+	if b.wc == nil {
+		return nil, errNotOpen
+	}
+	if !b.writing.CompareAndSwap(false, true) {
+		return nil, errWriteOpen
+	}
 	if err := session.control(`BEGIN IMMEDIATE`); err != nil {
+		defer b.writing.Store(false)
 		if session.canceled() {
 			// a BEGIN that ran while ctx ended must not stay open (with a
 			// live ctx the error is the BEGIN's own: nothing began)
@@ -605,14 +677,103 @@ func (b *Backend) beginWrite(session writeSession) (*wtx, error) {
 		}
 		return nil, classify(err)
 	}
-	w := &wtx{b: b, q: session.queryer, write: true}
+	w := &wtx{b: b, d: b.d, sql: b.sql, q: session.queryer, write: true, generation: b.generation}
 	if b.c.CheckCapture {
 		w.keys = capKeys{}
 	}
 	return w, nil
 }
 
+// active is called with life held. Statement handles never outlive their
+// transaction or operate on a later opening of the same Backend.
+func (w *wtx) active() error {
+	if w.done || w.generation != w.b.generation || w.b.wc == nil {
+		if w.failure != nil {
+			return fmt.Errorf("%w: %w", errTransactionFinished, w.failure)
+		}
+		return errTransactionFinished
+	}
+	return nil
+}
+
+func (w *wtx) Get(t uint16, pk []any) ([]any, error) {
+	w.b.life.RLock()
+	defer w.b.life.RUnlock()
+	if err := w.active(); err != nil {
+		return nil, err
+	}
+	row, err := w.rtx.Get(t, pk)
+	w.abortAfterError(err)
+	return row, err
+}
+
+func (w *wtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn func([]any) bool) error {
+	// Collect under the lifetime lease, then release it before callbacks.
+	// A callback may write again or close the backend.
+	all, err := func() ([][]any, error) {
+		w.b.life.RLock()
+		defer w.b.life.RUnlock()
+		if err := w.active(); err != nil {
+			return nil, err
+		}
+		tb, rows, err := w.rtx.rangeRows(t, idx, lo, hi, desc, limit)
+		if err != nil {
+			w.abortAfterError(err)
+			return nil, err
+		}
+		all, err := w.collectWriteRows(tb, rows)
+		w.abortAfterError(err)
+		return all, err
+	}()
+	if err != nil {
+		return err
+	}
+	for _, row := range all {
+		if !fn(row) {
+			break
+		}
+	}
+	return nil
+}
+
+func (w *wtx) exec(query string, args ...any) (sql.Result, error) {
+	w.b.life.RLock()
+	defer w.b.life.RUnlock()
+	if err := w.active(); err != nil {
+		return nil, err
+	}
+	result, err := w.q.exec(query, args...)
+	w.abortAfterError(err)
+	return result, err
+}
+
+// SQLite may roll back the whole transaction after these statement errors.
+// Explicitly end it in either case; a subsequent statement must never run
+// in autocommit mode through the old WTx. life is held by the caller.
+func (w *wtx) abortAfterError(err error) {
+	if err == nil {
+		return
+	}
+	abort := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	switch sqliteCode(err) & primaryCodeMask {
+	case codeFull, codeIOErr, codeInterrupt, codeNoMem:
+		abort = true
+	}
+	if !abort {
+		return
+	}
+	w.done = true
+	w.failure = classifyIn(w.d, err)
+	_ = w.b.maintenance.control(`ROLLBACK`)
+	w.b.writing.Store(false)
+}
+
 func (w *wtx) Put(t uint16, row []any) error {
+	w.b.life.RLock()
+	defer w.b.life.RUnlock()
+	if err := w.active(); err != nil {
+		return err
+	}
 	tb, err := w.table(t)
 	if err != nil {
 		return err
@@ -621,6 +782,7 @@ func (w *wtx) Put(t uint16, row []any) error {
 		return fmt.Errorf("sqlite: validate row: %w", err)
 	}
 	if _, err := w.q.exec(w.b.sql[t].put, row...); err != nil {
+		w.abortAfterError(err)
 		return fmt.Errorf("sqlite: put %s: %w", tb.Name, classifyIn(w.b.d, err))
 	}
 	w.note(t, tb.Key(row))
@@ -628,12 +790,18 @@ func (w *wtx) Put(t uint16, row []any) error {
 }
 
 func (w *wtx) Delete(t uint16, pk []any) error {
+	w.b.life.RLock()
+	defer w.b.life.RUnlock()
+	if err := w.active(); err != nil {
+		return err
+	}
 	tb, err := w.table(t)
 	if err != nil {
 		return err
 	}
 	res, err := w.q.exec(w.b.sql[t].del, pk...)
 	if err != nil {
+		w.abortAfterError(err)
 		return fmt.Errorf("sqlite: delete %s: %w", tb.Name, classify(err))
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
@@ -643,12 +811,16 @@ func (w *wtx) Delete(t uint16, pk []any) error {
 }
 
 func (w *wtx) Commit() error {
-	if w.done {
-		return errTransactionFinished
+	w.b.life.RLock()
+	defer w.b.life.RUnlock()
+	if err := w.active(); err != nil {
+		return err
 	}
+	defer w.b.writing.Store(false)
 	if w.keys != nil {
 		if err := w.checkCapture(); err != nil {
-			w.Rollback()
+			w.done = true
+			_ = w.b.maintenance.control(`ROLLBACK`)
 			return err
 		}
 	}
@@ -677,10 +849,16 @@ func (w *wtx) Commit() error {
 }
 
 func (w *wtx) Rollback() {
+	w.b.life.RLock()
+	defer w.b.life.RUnlock()
 	if w.done {
 		return
 	}
 	w.done = true
+	if w.generation != w.b.generation || w.b.wc == nil {
+		return
+	}
+	defer w.b.writing.Store(false)
 	_ = w.b.maintenance.control(`ROLLBACK`)
 }
 
@@ -700,8 +878,8 @@ func (b *Backend) Drop() (err error) {
 		return err
 	}
 	defer w.Rollback()
-	for i := range slices.Backward(b.d.Tables) {
-		if _, err := w.q.exec("DROP TABLE IF EXISTS " + quote(b.d.Tables[i].Name)); err != nil {
+	for i := range slices.Backward(w.d.Tables) {
+		if _, err := w.exec("DROP TABLE IF EXISTS " + quote(w.d.Tables[i].Name)); err != nil {
 			return classify(err)
 		}
 	}
@@ -715,7 +893,12 @@ func (b *Backend) Drop() (err error) {
 // Export writes a consistent image; position, when not nil, derives the
 // image position from the meta row of the same read.
 func (b *Backend) Export(ctx context.Context, w io.Writer, position schema.PositionFunc) (schema.Meta, error) {
-	meta, err := schema.ExportImage(ctx, w, position, b.Read, func() *schema.Desc { return b.d })
+	var meta schema.Meta
+	err := b.Read(ctx, func(reader schema.RTx) error {
+		var err error
+		meta, err = schema.WriteImage(w, reader.(*rtx).d, reader, position)
+		return err
+	})
 	if err != nil {
 		return meta, fmt.Errorf("sqlite: export image: %w", err)
 	}
@@ -730,7 +913,7 @@ func (b *Backend) Import(ctx context.Context, r io.Reader, check schema.ImageChe
 		if err := b.deleteAll(w); err != nil {
 			return err
 		}
-		if _, err := schema.ReadImage(r, b.d, check, put); err != nil {
+		if _, err := schema.ReadImage(r, w.d, check, put); err != nil {
 			return fmt.Errorf("sqlite: import image: %w", err)
 		}
 		return nil
@@ -743,11 +926,11 @@ func (b *Backend) InstallCandidate(ctx context.Context, candidate schema.Backend
 	if c, ok := candidate.(*Backend); ok && (c == b || c.c.Path == b.c.Path) {
 		return errSameCandidate
 	}
-	tables := make([]uint16, len(b.d.Tables))
-	for i := range tables {
-		tables[i] = b.d.Tables[i].ID
-	}
 	return b.replaceRows(ctx, func(w *wtx, put func(uint16, []any) error) error {
+		tables := make([]uint16, len(w.d.Tables))
+		for i := range tables {
+			tables[i] = w.d.Tables[i].ID
+		}
 		return candidate.Read(ctx, func(src schema.RTx) error {
 			if err := check(w, src); err != nil {
 				return err
@@ -769,13 +952,12 @@ func (b *Backend) replaceRows(ctx context.Context, load func(w *wtx, put func(ui
 	}
 	defer w.Rollback()
 	if err := load(w, func(t uint16, row []any) error {
-		_, err := w.q.exec(b.sql[t].put, row...)
-		return classifyIn(b.d, err)
+		return w.Put(t, row)
 	}); err != nil {
 		return err
 	}
 	if w.keys != nil {
-		if _, err := w.q.exec(`DELETE FROM temp.chg`); err != nil {
+		if _, err := w.exec(`DELETE FROM temp.chg`); err != nil {
 			return err
 		}
 		w.keys = nil
@@ -793,8 +975,8 @@ func (b *Backend) replaceRows(ctx context.Context, load func(w *wtx, put func(ui
 }
 
 func (b *Backend) deleteAll(w *wtx) error {
-	for i := range slices.Backward(b.d.Tables) {
-		if _, err := w.q.exec("DELETE FROM " + quote(b.d.Tables[i].Name)); err != nil {
+	for i := range slices.Backward(w.d.Tables) {
+		if _, err := w.exec("DELETE FROM " + quote(w.d.Tables[i].Name)); err != nil {
 			return classify(err)
 		}
 	}

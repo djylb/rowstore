@@ -60,6 +60,11 @@ func AppendValue(b []byte, v any) []byte {
 	case int64:
 		return binary.AppendVarint(append(b, tagInt), x)
 	case float64:
+		// SQLite and Compare treat both zero signs as one value. Their
+		// encoded keys must also agree in maps and unique-index checks.
+		if x == 0 {
+			x = 0
+		}
 		return binary.BigEndian.AppendUint64(append(b, tagReal), math.Float64bits(x))
 	case string:
 		return append(binary.AppendUvarint(append(b, tagText), uint64(len(x))), x...)
@@ -385,7 +390,11 @@ func WriteImage(w io.Writer, d *Desc, r RTx, position PositionFunc) (Meta, error
 	if err := bw.Flush(); err != nil {
 		return Meta{}, fmt.Errorf("schema: flush image: %w", err)
 	}
-	_, err := w.Write(h.Sum(nil))
+	checksum := h.Sum(nil)
+	n, err := w.Write(checksum)
+	if err == nil && n != len(checksum) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		return m, fmt.Errorf("schema: write image checksum: %w", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 )
 
 var (
@@ -31,6 +32,9 @@ var (
 	errWrongColumnCount      = errors.New("values for")
 	errWrongKeyCount         = errors.New("key values for")
 	errWrongValueType        = errors.New("column")
+	errInvalidColumn         = errors.New("invalid or repeated column position")
+	errDuplicateColumn       = errors.New("duplicate column name")
+	errInvalidKind           = errors.New("invalid column kind")
 )
 
 // Kind is a column's storage class. Values are int64, float64, string,
@@ -45,7 +49,12 @@ const (
 	Blob
 )
 
-func (k Kind) String() string { return [...]string{"INTEGER", "REAL", "TEXT", "BLOB"}[k] }
+func (k Kind) String() string {
+	if k > Blob {
+		return fmt.Sprintf("Kind(%d)", uint8(k))
+	}
+	return [...]string{"INTEGER", "REAL", "TEXT", "BLOB"}[k]
+}
 
 // Col is one column. Ref names the parent table whose id the column holds;
 // deleting the parent deletes the row (the engine writes that cascade, a
@@ -148,9 +157,18 @@ func validateTable(t *Table, names map[string]uint16, indexes map[string]bool) e
 	if !validName(t.Name) {
 		return fmt.Errorf("%w %q", errInvalidTableName, t.Name)
 	}
+	columns := make(map[string]bool, len(t.Cols))
 	for _, c := range t.Cols {
 		if !validName(c.Name) {
 			return fmt.Errorf("schema: %s: %w %q", t.Name, errInvalidColumnName, c.Name)
+		}
+		name := strings.ToLower(c.Name)
+		if columns[name] {
+			return fmt.Errorf("schema: %s: %w %q", t.Name, errDuplicateColumn, c.Name)
+		}
+		columns[name] = true
+		if c.Kind > Blob {
+			return fmt.Errorf("schema: %s.%s: %w %d", t.Name, c.Name, errInvalidKind, c.Kind)
 		}
 	}
 	for _, x := range t.Index {
@@ -169,6 +187,30 @@ func validateTable(t *Table, names map[string]uint16, indexes map[string]bool) e
 func validateColumns(t *Table) error {
 	if len(t.PK) == 0 {
 		return fmt.Errorf("schema: %s %w", t.Name, errMissingPrimaryKey)
+	}
+	checkPositions := func(name string, cols []int) error {
+		seen := make(map[int]bool, len(cols))
+		for _, c := range cols {
+			if c < 0 || c >= len(t.Cols) || seen[c] {
+				return fmt.Errorf("schema: %s %s: %w %d", t.Name, name, errInvalidColumn, c)
+			}
+			seen[c] = true
+		}
+		return nil
+	}
+	if err := checkPositions("primary key", t.PK); err != nil {
+		return err
+	}
+	for _, x := range t.Index {
+		if len(x.Cols) == 0 {
+			return fmt.Errorf("schema: %s index %s: %w", t.Name, x.Name, errMissingPrimaryKey)
+		}
+		if err := checkPositions(x.Name, x.Cols); err != nil {
+			return err
+		}
+		if err := checkPositions(x.Name+" sparse", x.Sparse); err != nil {
+			return err
+		}
 	}
 	if t.Seq && (len(t.PK) != 1 || t.Cols[t.PK[0]].Kind != Int) {
 		return fmt.Errorf("schema: %s: %w", t.Name, errInvalidSequenceKey)
@@ -419,22 +461,21 @@ func valueKind(v any) (Kind, bool) {
 // (TEXT read as bytes and the like); it fails on values it cannot convert.
 func Conform(c Col, v any) (any, error) {
 	switch x := v.(type) {
-	case nil:
-		return v, nil
 	case []byte:
 		if c.Kind == Text {
-			return string(x), nil
+			v = string(x)
+		} else {
+			v = slices.Clone(x)
 		}
-		return slices.Clone(x), nil
 	case string:
 		if c.Kind == Blob {
-			return []byte(x), nil
+			v = []byte(x)
 		}
 	case int:
-		return int64(x), nil
+		v = int64(x)
 	case float64:
-		if c.Kind == Int && x == math.Trunc(x) {
-			return int64(x), nil
+		if c.Kind == Int && x == math.Trunc(x) && x >= -0x1p63 && x < 0x1p63 {
+			v = int64(x)
 		}
 	}
 	return v, checkVal(c, v)

@@ -1,0 +1,7 @@
+// Host test surrogate for the availability gate in driver_none.go.
+// This is not a simulation of the MIPS ABI, kernel, or SQLite driver.
+package sqlite
+
+const driverOK = false
+
+func sqliteCode(error) int { return 0 }
