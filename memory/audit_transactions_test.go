@@ -3,6 +3,9 @@ package memory_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"sync"
 	"testing"
 
@@ -10,29 +13,13 @@ import (
 	"github.com/djylb/rowstore/schema"
 )
 
-func auditDesc() *schema.Desc {
-	return schema.MustBuild(1, []schema.Table{
-		{Name: "meta", PK: []int{0}, Cols: []schema.Col{{Name: "id", Kind: schema.Int}, {Name: "schema", Kind: schema.Int}}},
-		{Name: "items", PK: []int{0}, Cols: []schema.Col{{Name: "id", Kind: schema.Int}, {Name: "name", Kind: schema.Text}}},
-	})
-}
-
 func TestAuditFinishedWriteCannotMutateCommittedState(t *testing.T) {
-	b := memory.New()
-	if _, err := b.Open(context.Background(), nil, auditDesc()); err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	w, err := b.Begin(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Put(1, []any{int64(1), "before"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Commit(); err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+
+	b := auditOpened(t, auditDesc())
+	w := auditBegin(t, b)
+	auditPut(t, w, 1, int64(1), auditBefore)
+	auditCommit(t, w)
 	if err := w.Put(1, []any{int64(1), "after"}); err == nil {
 		t.Error("Put accepted a finished transaction")
 	}
@@ -40,11 +27,11 @@ func TestAuditFinishedWriteCannotMutateCommittedState(t *testing.T) {
 		t.Error("Delete accepted a finished transaction")
 	}
 	if err := b.Read(context.Background(), func(r schema.RTx) error {
-		row, err := r.Get(1, []any{int64(1)})
+		row, err := auditGet(r, int64(1))
 		if err != nil {
 			return err
 		}
-		if row == nil || row[1] != "before" {
+		if row == nil || row[1] != auditBefore {
 			t.Errorf("published row changed after Commit: %v", row)
 		}
 		return nil
@@ -54,68 +41,50 @@ func TestAuditFinishedWriteCannotMutateCommittedState(t *testing.T) {
 }
 
 func TestAuditCloseDoesNotLeaveWriterReserved(t *testing.T) {
-	b := memory.New()
-	if _, err := b.Open(context.Background(), nil, auditDesc()); err != nil {
-		t.Fatal(err)
-	}
-	w, err := b.Begin(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Put(1, []any{int64(1), "pending"}); err != nil {
-		t.Fatal(err)
-	}
+	t.Parallel()
+
+	b := auditOpened(t, auditDesc())
+	w := auditBegin(t, b)
+	auditPut(t, w, 1, int64(1), "pending")
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.Open(context.Background(), nil, auditDesc()); err != nil {
 		t.Fatal(err)
 	}
-	defer b.Close()
 	next, err := b.Begin(context.Background())
 	if err != nil {
 		t.Fatalf("Close left writer reserved: %v", err)
 	}
 	defer next.Rollback()
-	if err := w.Commit(); err == nil {
+	if err = w.Commit(); err == nil {
 		t.Fatal("old transaction committed after close/reopen")
 	}
+}
+
+// auditSourceImage returns an image holding the row that the in-flight
+// import below must never publish.
+func auditSourceImage(t *testing.T, d *schema.Desc) []byte {
+	t.Helper()
+	source := auditOpened(t, d)
+	w := auditBegin(t, source)
+	auditPut(t, w, 0, int64(1), int64(1))
+	auditPut(t, w, 1, int64(1), "candidate")
+	auditCommit(t, w)
+	return auditExport(t, source)
 }
 
 // A blocked input reader is an explicit event boundary: Close/reopen occurs
 // after replacement reserved the writer but before any image bytes arrive.
 func TestAuditCloseInvalidatesInFlightImport(t *testing.T) {
+	t.Parallel()
+
 	d := auditDesc()
-	source := memory.New()
-	if _, err := source.Open(context.Background(), nil, d); err != nil {
-		t.Fatal(err)
-	}
-	defer source.Close()
-	w, err := source.Begin(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Put(0, []any{int64(1), int64(1)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Put(1, []any{int64(1), "candidate"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	var image bytes.Buffer
-	if _, err := source.Export(context.Background(), &image, nil); err != nil {
-		t.Fatal(err)
-	}
-	target := memory.New()
-	if _, err := target.Open(context.Background(), nil, d); err != nil {
-		t.Fatal(err)
-	}
-	defer target.Close()
+	image := auditSourceImage(t, d)
+	target := auditOpened(t, d)
 	entered := make(chan struct{})
 	proceed := make(chan struct{})
-	input := &auditGateReader{Reader: bytes.NewReader(image.Bytes()), entered: entered, proceed: proceed}
+	input := &auditGateReader{Reader: bytes.NewReader(image), entered: entered, proceed: proceed}
 	done := make(chan error, 1)
 	go func() { done <- target.Import(context.Background(), input, nil) }()
 	<-entered
@@ -135,14 +104,16 @@ func TestAuditCloseInvalidatesInFlightImport(t *testing.T) {
 	if importErr == nil {
 		t.Error("in-flight old import published into reopened backend")
 	}
-	if err := next.Put(1, []any{int64(2), "new"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := next.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if err := target.Read(context.Background(), func(r schema.RTx) error {
-		old, err := r.Get(1, []any{int64(1)})
+	auditPut(t, next, 1, int64(2), "new")
+	auditCommit(t, next)
+	auditExpectMissing(t, target, 1)
+}
+
+// auditExpectMissing checks that table 1 holds no row with the given id.
+func auditExpectMissing(t *testing.T, b *memory.Backend, id int64) {
+	t.Helper()
+	if err := b.Read(context.Background(), func(r schema.RTx) error {
+		old, err := auditGet(r, id)
 		if old != nil {
 			t.Errorf("old import published: %v", old)
 		}
@@ -161,5 +132,12 @@ type auditGateReader struct {
 
 func (r *auditGateReader) Read(p []byte) (int, error) {
 	r.once.Do(func() { close(r.entered); <-r.proceed })
-	return r.Reader.Read(p)
+	n, err := r.Reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		return n, io.EOF
+	}
+	if err != nil {
+		return n, fmt.Errorf("read image: %w", err)
+	}
+	return n, nil
 }

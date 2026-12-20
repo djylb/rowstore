@@ -21,6 +21,8 @@ import (
 const (
 	testMetaTable    = "meta"
 	testSchemaColumn = "schema"
+	testItemsTable   = "items"
+	testNameColumn   = "name"
 )
 
 func testDesc() *schema.Desc {
@@ -28,8 +30,8 @@ func testDesc() *schema.Desc {
 		{Name: testMetaTable, PK: []int{0}, Cols: []schema.Col{
 			{Name: "id", Kind: schema.Int}, {Name: testSchemaColumn, Kind: schema.Int},
 		}},
-		{Name: "items", PK: []int{0}, Cols: []schema.Col{
-			{Name: "id", Kind: schema.Int}, {Name: "name", Kind: schema.Text},
+		{Name: testItemsTable, PK: []int{0}, Cols: []schema.Col{
+			{Name: "id", Kind: schema.Int}, {Name: testNameColumn, Kind: schema.Text},
 		}},
 	})
 }

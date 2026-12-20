@@ -3,7 +3,7 @@ package memory_test
 import (
 	"bytes"
 	"context"
-	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/djylb/rowstore/memory"
@@ -11,47 +11,40 @@ import (
 )
 
 func TestAuditEveryTruncatedImageKeepsOldState(t *testing.T) {
-	source := memory.New()
-	target := memory.New()
+	t.Parallel()
+
+	source := auditOpened(t, auditDesc())
+	target := auditOpened(t, auditDesc())
 	for i, b := range []*memory.Backend{source, target} {
-		if _, err := b.Open(context.Background(), nil, auditDesc()); err != nil {
-			t.Fatal(err)
-		}
-		defer b.Close()
-		w, err := b.Begin(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := w.Put(0, []any{int64(1), int64(1)}); err != nil {
-			t.Fatal(err)
-		}
-		if err := w.Put(1, []any{int64(i + 1), fmt.Sprint(i)}); err != nil {
-			t.Fatal(err)
-		}
-		if err := w.Commit(); err != nil {
-			t.Fatal(err)
-		}
+		w := auditBegin(t, b)
+		auditPut(t, w, 0, int64(1), int64(1))
+		auditPut(t, w, 1, int64(i+1), strconv.Itoa(i))
+		auditCommit(t, w)
 	}
-	var image bytes.Buffer
-	if _, err := source.Export(context.Background(), &image, nil); err != nil {
-		t.Fatal(err)
-	}
-	for cut := 0; cut < image.Len(); cut++ {
-		if err := target.Import(context.Background(), bytes.NewReader(image.Bytes()[:cut]), nil); err == nil {
+	image := auditExport(t, source)
+	for cut := range image {
+		if err := target.Import(context.Background(), bytes.NewReader(image[:cut]), nil); err == nil {
 			t.Fatalf("truncated image at byte %d accepted", cut)
 		}
-		if err := target.Read(context.Background(), func(r schema.RTx) error {
-			old, err := r.Get(1, []any{int64(2)})
-			if err != nil {
-				return err
-			}
-			incoming, err := r.Get(1, []any{int64(1)})
-			if old == nil || incoming != nil {
-				t.Errorf("cut %d changed state: old=%v incoming=%v", cut, old, incoming)
-			}
+		auditExpectOldState(t, target, cut)
+	}
+}
+
+// auditExpectOldState checks that the target still holds its own row and
+// none of the incoming image's.
+func auditExpectOldState(t *testing.T, target *memory.Backend, cut int) {
+	t.Helper()
+	if err := target.Read(context.Background(), func(r schema.RTx) error {
+		old, err := auditGet(r, int64(2))
+		if err != nil {
 			return err
-		}); err != nil {
-			t.Fatal(err)
 		}
+		incoming, err := auditGet(r, int64(1))
+		if old == nil || incoming != nil {
+			t.Errorf("cut %d changed state: old=%v incoming=%v", cut, old, incoming)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -68,8 +68,8 @@ func TestSQLiteImageRoundTrip(t *testing.T) {
 		{Name: testMetaTable, PK: []int{0}, Cols: []schema.Col{
 			{Name: "id", Kind: schema.Int}, {Name: testSchemaColumn, Kind: schema.Int},
 		}},
-		{Name: "items", PK: []int{0}, Cols: []schema.Col{
-			{Name: "id", Kind: schema.Int}, {Name: "name", Kind: schema.Text},
+		{Name: testItemsTable, PK: []int{0}, Cols: []schema.Col{
+			{Name: "id", Kind: schema.Int}, {Name: testNameColumn, Kind: schema.Text},
 		}, Index: []schema.Index{{Name: "item_names", Cols: []int{1}, Unique: true}}},
 	})
 	source := openImageSource(t, d)

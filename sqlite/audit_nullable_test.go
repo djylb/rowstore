@@ -15,8 +15,8 @@ import (
 func auditNullableBackend(t *testing.T, kind schema.Kind, unique bool) *sqlite.Backend {
 	t.Helper()
 	d := schema.MustBuild(1, []schema.Table{
-		{Name: "meta", PK: []int{0}, Cols: []schema.Col{{Name: "id", Kind: schema.Int}, {Name: "schema", Kind: schema.Int}}},
-		{Name: "items", PK: []int{0}, Cols: []schema.Col{{Name: "id", Kind: schema.Int}, {Name: "value", Kind: kind, Null: true}, {Name: "suffix", Kind: schema.Int}}, Index: []schema.Index{{Name: "item_value", Cols: []int{1}, Unique: unique}, {Name: "item_pair", Cols: []int{1, 2}}}},
+		{Name: testMetaTable, PK: []int{0}, Cols: []schema.Col{{Name: "id", Kind: schema.Int}, {Name: testSchemaColumn, Kind: schema.Int}}},
+		{Name: testItemsTable, PK: []int{0}, Cols: []schema.Col{{Name: "id", Kind: schema.Int}, {Name: "value", Kind: kind, Null: true}, {Name: "suffix", Kind: schema.Int}}, Index: []schema.Index{{Name: "item_value", Cols: []int{1}, Unique: unique}, {Name: "item_pair", Cols: []int{1, 2}}}},
 	})
 	dir := t.TempDir()
 	b := sqlite.File(filepath.Join(dir, "test.db"), "test.lock")
@@ -28,19 +28,20 @@ func auditNullableBackend(t *testing.T, kind schema.Kind, unique bool) *sqlite.B
 }
 
 func TestAuditUniqueNullDiffersFromZero(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
+		zero any
 		name string
 		kind schema.Kind
-		zero any
 	}{
-		{"integer", schema.Int, int64(0)}, {"real", schema.Real, float64(0)}, {"text", schema.Text, ""}, {"blob", schema.Blob, []byte{}},
+		{int64(0), "integer", schema.Int}, {float64(0), "real", schema.Real}, {"", "text", schema.Text}, {[]byte{}, "blob", schema.Blob},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			b := auditNullableBackend(t, tc.kind, true)
-			w, err := b.Begin(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
+			w := auditBegin(t, b)
 			defer w.Rollback()
 			if err := w.Put(1, []any{int64(1), nil, int64(0)}); err != nil {
 				t.Fatal(err)
@@ -54,19 +55,16 @@ func TestAuditUniqueNullDiffersFromZero(t *testing.T) {
 			if err := w.Put(1, []any{int64(4), tc.zero, int64(0)}); err == nil {
 				t.Fatal("two zeros must still conflict")
 			}
-			if err := w.Commit(); err != nil {
-				t.Fatal(err)
-			}
+			auditCommit(t, w)
 		})
 	}
 }
 
 func TestAuditNullableRangesFollowSchemaOrder(t *testing.T) {
+	t.Parallel()
+
 	b := auditNullableBackend(t, schema.Int, false)
-	w, err := b.Begin(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	w := auditBegin(t, b)
 	defer w.Rollback()
 	rows := [][]any{{int64(1), nil, int64(1)}, {int64(2), nil, int64(2)}, {int64(3), int64(0), int64(1)}, {int64(4), int64(0), int64(2)}, {int64(5), int64(1), int64(0)}}
 	for _, row := range rows {
@@ -74,24 +72,30 @@ func TestAuditNullableRangesFollowSchemaOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := w.Commit(); err != nil {
-		t.Fatal(err)
-	}
+	auditCommit(t, w)
 	for _, tc := range []struct {
 		name   string
-		idx    uint16
 		lo, hi []any
 		want   []int64
+		idx    uint16
 	}{
-		{"equal_null", 1, []any{nil}, []any{nil}, []int64{1, 2}},
-		{"from_null", 1, []any{nil}, nil, []int64{1, 2, 3, 4, 5}},
-		{"through_zero", 1, nil, []any{int64(0)}, []int64{1, 2, 3, 4}},
-		{"composite", 2, []any{nil, int64(2)}, []any{int64(0), int64(1)}, []int64{2, 3}},
+		{"equal_null", []any{nil}, []any{nil}, []int64{1, 2}, 1},
+		{"from_null", []any{nil}, nil, []int64{1, 2, 3, 4, 5}, 1},
+		{"through_zero", nil, []any{int64(0)}, []int64{1, 2, 3, 4}, 1},
+		{"composite", []any{nil, int64(2)}, []any{int64(0), int64(1)}, []int64{2, 3}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			var got []int64
 			if err := b.Read(context.Background(), func(r schema.RTx) error {
-				return r.Range(1, tc.idx, tc.lo, tc.hi, false, 0, func(row []any) bool { got = append(got, row[0].(int64)); return true })
+				return r.Range(1, tc.idx, tc.lo, tc.hi, false, 0, func(row []any) bool {
+					id, ok := row[0].(int64)
+					if ok {
+						got = append(got, id)
+					}
+					return ok
+				})
 			}); err != nil {
 				t.Fatal(err)
 			}

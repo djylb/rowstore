@@ -75,7 +75,7 @@ func (b *Backend) InstallCandidate(ctx context.Context, candidate schema.Backend
 	defer release()
 	var st *state
 	if err := candidate.Read(ctx, func(src schema.RTx) error {
-		if err := check(&rtx{st: b.state.Load(), ctx: ctx}, src); err != nil {
+		if err := check(&rtx{st: b.state.Load(), ctxErr: ctxChecker(ctx)}, src); err != nil {
 			return err
 		}
 		st = newState(d)
@@ -107,7 +107,7 @@ func (b *Backend) OfflineRead(ctx context.Context, _ schema.FS, _ *schema.Desc, 
 	if st == nil {
 		return nil
 	}
-	return fn(&rtx{st: st, ctx: ctx})
+	return fn(&rtx{st: st, ctxErr: ctxChecker(ctx)})
 }
 
 // OpenColdTarget opens the store and runs check on its committed state.
@@ -262,14 +262,22 @@ func (b *Backend) check() error {
 }
 
 type rtx struct {
-	st    *state
-	dirty map[uint16]*table
-	ctx   context.Context
+	st     *state
+	dirty  map[uint16]*table
+	ctxErr func() error
+}
+
+// ctxChecker returns ctx.Err as a function; a nil ctx never fails.
+func ctxChecker(ctx context.Context) func() error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err
 }
 
 func (r *rtx) contextError() error {
-	if r.ctx != nil {
-		if err := r.ctx.Err(); err != nil {
+	if r.ctxErr != nil {
+		if err := r.ctxErr(); err != nil {
 			return fmt.Errorf("memory: check transaction context: %w", err)
 		}
 	}
@@ -322,20 +330,26 @@ func (r *rtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn
 		n++
 		return fn(schema.CloneRow(row)) && (limit <= 0 || n < limit)
 	}
+	walkRows(rows, start, end, desc, visit)
+	return contextErr
+}
+
+// walkRows calls visit for rows[start:end] in the given direction until it
+// returns false.
+func walkRows(rows [][]any, start, end int, desc bool, visit func([]any) bool) {
 	if desc {
 		for i := end - 1; i >= start; i-- {
 			if !visit(rows[i]) {
-				break
+				return
 			}
 		}
-		return contextErr
+		return
 	}
 	for i := start; i < end; i++ {
 		if !visit(rows[i]) {
-			break
+			return
 		}
 	}
-	return contextErr
 }
 
 func rangeBounds(t *schema.Table, idx uint16, rows [][]any, lo, hi []any) (int, int) {
@@ -371,7 +385,7 @@ func (b *Backend) Read(ctx context.Context, fn func(schema.RTx) error) error {
 	if err != nil {
 		return err
 	}
-	return fn(&rtx{st: st, ctx: ctx})
+	return fn(&rtx{st: st, ctxErr: ctxChecker(ctx)})
 }
 
 // Load reads tables from the current state.
@@ -401,7 +415,7 @@ func (b *Backend) Begin(ctx context.Context) (schema.WTx, error) {
 		return nil, errWriteOpen
 	}
 	b.writing = true
-	return &wtx{st: b.state.Load(), dirty: map[uint16]*table{}, ctx: ctx, b: b.data, d: b.d, generation: b.generation}, nil
+	return &wtx{st: b.state.Load(), dirty: map[uint16]*table{}, ctxErr: ctxChecker(ctx), b: b.data, d: b.d, generation: b.generation}, nil
 }
 
 // active prevents a finished or superseded transaction from touching its
@@ -462,6 +476,16 @@ func (w *wtx) Put(t uint16, row []any) error {
 		return fmt.Errorf("memory: validate row: %w", err)
 	}
 	k := schema.KeyString(tb.t.Key(row))
+	if err := checkUnique(tb, k, row); err != nil {
+		return err
+	}
+	tb.rows[k] = schema.CloneRow(row)
+	return nil
+}
+
+// checkUnique reports the first unique index of tb that row (stored under
+// key k) would violate.
+func checkUnique(tb *table, k string, row []any) error {
 	for i, x := range tb.t.Index {
 		if !x.Unique || !tb.t.InIndex(uint16(i+1), row) {
 			continue
@@ -472,7 +496,6 @@ func (w *wtx) Put(t uint16, row []any) error {
 			}
 		}
 	}
-	tb.rows[k] = schema.CloneRow(row)
 	return nil
 }
 
@@ -588,7 +611,7 @@ func (b *Backend) Export(ctx context.Context, w io.Writer, position schema.Posit
 	if err != nil {
 		return schema.Meta{}, err
 	}
-	meta, err := schema.WriteImage(w, d, &rtx{st: st, ctx: ctx}, position)
+	meta, err := schema.WriteImage(w, d, &rtx{st: st, ctxErr: ctxChecker(ctx)}, position)
 	if err != nil {
 		return meta, fmt.Errorf("memory: export image: %w", err)
 	}

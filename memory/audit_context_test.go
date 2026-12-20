@@ -10,11 +10,9 @@ import (
 )
 
 func TestAuditMemoryContextBoundsOperations(t *testing.T) {
-	b := memory.New()
-	if _, err := b.Open(context.Background(), nil, auditDesc()); err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
+	t.Parallel()
+
+	b := auditOpened(t, auditDesc())
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	if w, err := b.Begin(canceled); !errors.Is(err, context.Canceled) {
@@ -28,13 +26,8 @@ func TestAuditMemoryContextBoundsOperations(t *testing.T) {
 		t.Errorf("Read with canceled context = %v; callback invoked = %v", err, called)
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	w, err := b.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Put(1, []any{int64(1), "before"}); err != nil {
-		t.Fatal(err)
-	}
+	w := auditBeginContext(ctx, t, b)
+	auditPut(t, w, 1, int64(1), auditBefore)
 	stop()
 	if err := w.Put(1, []any{int64(2), "after"}); !errors.Is(err, context.Canceled) {
 		t.Errorf("Put after cancellation = %v", err)
@@ -43,16 +36,18 @@ func TestAuditMemoryContextBoundsOperations(t *testing.T) {
 }
 
 func TestAuditMemoryCanceledOpenDoesNotAcquireStore(t *testing.T) {
+	t.Parallel()
+
 	b := memory.New()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := b.Open(ctx, nil, auditDesc()); !errors.Is(err, context.Canceled) {
 		t.Errorf("Open with canceled context = %v", err)
 	}
-	defer b.Close()
+	t.Cleanup(func() { _ = b.Close() })
 	other := b.Handle()
 	if _, err := other.Open(context.Background(), nil, auditDesc()); err != nil {
 		t.Fatalf("canceled Open acquired the store: %v", err)
 	}
-	defer other.Close()
+	t.Cleanup(func() { _ = other.Close() })
 }

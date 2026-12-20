@@ -93,8 +93,8 @@ type Backend struct {
 	c          Config
 	mu         sync.Mutex
 	life       sync.RWMutex
-	writing    atomic.Bool
 	generation uint64 // guarded by life; invalidates handles across Close
+	writing    atomic.Bool
 	// temporary marks a candidate: Open creates a private temporary database.
 	temporary bool
 }
@@ -414,8 +414,8 @@ type queryer struct {
 type rtx struct {
 	b     *Backend
 	d     *schema.Desc
-	sql   []tableSQL
 	q     queryer
+	sql   []tableSQL
 	write bool
 }
 
@@ -643,11 +643,11 @@ func (b *Backend) execWrite(ctx context.Context, s string, args ...any) (sql.Res
 }
 
 type wtx struct {
-	keys capKeys
+	keys    capKeys
+	failure error
 	rtx
-	done       bool
 	generation uint64
-	failure    error
+	done       bool
 }
 
 // Begin starts BEGIN IMMEDIATE on the write connection.
@@ -716,7 +716,7 @@ func (w *wtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn
 		if err := w.active(); err != nil {
 			return nil, err
 		}
-		tb, rows, err := w.rtx.rangeRows(t, idx, lo, hi, desc, limit)
+		tb, rows, err := w.rangeRows(t, idx, lo, hi, desc, limit)
 		if err != nil {
 			w.abortAfterError(err)
 			return nil, err
@@ -736,15 +736,15 @@ func (w *wtx) Range(t uint16, idx uint16, lo, hi []any, desc bool, limit int, fn
 	return nil
 }
 
-func (w *wtx) exec(query string, args ...any) (sql.Result, error) {
+func (w *wtx) exec(query string, args ...any) error {
 	w.b.life.RLock()
 	defer w.b.life.RUnlock()
 	if err := w.active(); err != nil {
-		return nil, err
+		return err
 	}
-	result, err := w.q.exec(query, args...)
+	_, err := w.q.exec(query, args...)
 	w.abortAfterError(err)
-	return result, err
+	return err
 }
 
 // SQLite may roll back the whole transaction after these statement errors.
@@ -879,7 +879,7 @@ func (b *Backend) Drop() (err error) {
 	}
 	defer w.Rollback()
 	for i := range slices.Backward(w.d.Tables) {
-		if _, err := w.exec("DROP TABLE IF EXISTS " + quote(w.d.Tables[i].Name)); err != nil {
+		if err := w.exec("DROP TABLE IF EXISTS " + quote(w.d.Tables[i].Name)); err != nil {
 			return classify(err)
 		}
 	}
@@ -895,9 +895,15 @@ func (b *Backend) Drop() (err error) {
 func (b *Backend) Export(ctx context.Context, w io.Writer, position schema.PositionFunc) (schema.Meta, error) {
 	var meta schema.Meta
 	err := b.Read(ctx, func(reader schema.RTx) error {
+		r, ok := reader.(*rtx)
+		if !ok {
+			return fmt.Errorf("%w %T", errForeignReader, reader)
+		}
 		var err error
-		meta, err = schema.WriteImage(w, reader.(*rtx).d, reader, position)
-		return err
+		if meta, err = schema.WriteImage(w, r.d, reader, position); err != nil {
+			return fmt.Errorf("write: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
 		return meta, fmt.Errorf("sqlite: export image: %w", err)
@@ -957,7 +963,7 @@ func (b *Backend) replaceRows(ctx context.Context, load func(w *wtx, put func(ui
 		return err
 	}
 	if w.keys != nil {
-		if _, err := w.exec(`DELETE FROM temp.chg`); err != nil {
+		if err := w.exec(`DELETE FROM temp.chg`); err != nil {
 			return err
 		}
 		w.keys = nil
@@ -976,7 +982,7 @@ func (b *Backend) replaceRows(ctx context.Context, load func(w *wtx, put func(ui
 
 func (b *Backend) deleteAll(w *wtx) error {
 	for i := range slices.Backward(w.d.Tables) {
-		if _, err := w.exec("DELETE FROM " + quote(w.d.Tables[i].Name)); err != nil {
+		if err := w.exec("DELETE FROM " + quote(w.d.Tables[i].Name)); err != nil {
 			return classify(err)
 		}
 	}

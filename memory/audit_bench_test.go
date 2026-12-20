@@ -2,6 +2,7 @@ package memory_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/djylb/rowstore/memory"
@@ -31,7 +32,12 @@ func auditBenchmarkStore(b *testing.B) *memory.Backend {
 func BenchmarkAuditMemoryRead(b *testing.B) {
 	store := auditBenchmarkStore(b)
 	key := []any{int64(1)}
-	read := func(r schema.RTx) error { _, err := r.Get(1, key); return err }
+	read := func(r schema.RTx) error {
+		if _, err := r.Get(1, key); err != nil {
+			return fmt.Errorf("get row: %w", err)
+		}
+		return nil
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {

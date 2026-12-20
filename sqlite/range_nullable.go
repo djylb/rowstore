@@ -1,6 +1,7 @@
 package sqlite
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/djylb/rowstore/schema"
@@ -52,36 +53,46 @@ func nullableRangeSQL(t *schema.Table, idx uint16, lo, hi []any, desc bool, limi
 func nullableBound(t *schema.Table, cols []int, bound []any, lower bool) (string, []any) {
 	var q string
 	var args []any
-	for i := len(bound) - 1; i >= 0; i-- {
-		col, value := quote(t.Cols[cols[i]].Name), bound[i]
+	for i, value := range slices.Backward(bound) {
+		col := quote(t.Cols[cols[i]].Name)
 		if i == len(bound)-1 {
-			switch {
-			case lower && value == nil:
-				q = "1"
-			case value == nil:
-				q = col + " IS NULL"
-			case lower:
-				q, args = col+">=?", []any{value}
-			default:
-				q, args = "("+col+" IS NULL OR "+col+"<=?)", []any{value}
-			}
+			q, args = lastNullableBound(col, value, lower)
 			continue
 		}
-		strict := "0"
-		var prefix []any
-		switch {
-		case lower && value == nil:
-			strict = col + " IS NOT NULL"
-		case value == nil:
-			// No value sorts before NULL.
-		case lower:
-			strict, prefix = col+">?", []any{value}
-		default:
-			strict, prefix = "("+col+" IS NULL OR "+col+"<?)", []any{value}
-		}
+		strict, prefix := strictNullableBound(col, value, lower)
 		q = "(" + strict + " OR (" + col + " IS ? AND " + q + "))"
 		prefix = append(prefix, value)
 		args = append(prefix, args...)
 	}
 	return q, args
+}
+
+// lastNullableBound is the condition on the final bound position.
+func lastNullableBound(col string, value any, lower bool) (string, []any) {
+	switch {
+	case lower && value == nil:
+		return "1", nil
+	case value == nil:
+		return col + " IS NULL", nil
+	case lower:
+		return col + ">=?", []any{value}
+	default:
+		return "(" + col + " IS NULL OR " + col + "<=?)", []any{value}
+	}
+}
+
+// strictNullableBound is the condition that a strict difference at an
+// earlier position wins, with the arguments it binds.
+func strictNullableBound(col string, value any, lower bool) (string, []any) {
+	switch {
+	case lower && value == nil:
+		return col + " IS NOT NULL", nil
+	case value == nil:
+		// No value sorts before NULL.
+		return "0", nil
+	case lower:
+		return col + ">?", []any{value}
+	default:
+		return "(" + col + " IS NULL OR " + col + "<?)", []any{value}
+	}
 }

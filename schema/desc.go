@@ -188,30 +188,45 @@ func validateColumns(t *Table) error {
 	if len(t.PK) == 0 {
 		return fmt.Errorf("schema: %s %w", t.Name, errMissingPrimaryKey)
 	}
-	checkPositions := func(name string, cols []int) error {
-		seen := make(map[int]bool, len(cols))
-		for _, c := range cols {
-			if c < 0 || c >= len(t.Cols) || seen[c] {
-				return fmt.Errorf("schema: %s %s: %w %d", t.Name, name, errInvalidColumn, c)
-			}
-			seen[c] = true
-		}
-		return nil
-	}
-	if err := checkPositions("primary key", t.PK); err != nil {
+	if err := checkPositions(t, "primary key", t.PK); err != nil {
 		return err
 	}
+	if err := validateIndexColumns(t); err != nil {
+		return err
+	}
+	return validateKeyColumns(t)
+}
+
+// checkPositions requires cols to be distinct column positions of t.
+func checkPositions(t *Table, name string, cols []int) error {
+	seen := make(map[int]bool, len(cols))
+	for _, c := range cols {
+		if c < 0 || c >= len(t.Cols) || seen[c] {
+			return fmt.Errorf("schema: %s %s: %w %d", t.Name, name, errInvalidColumn, c)
+		}
+		seen[c] = true
+	}
+	return nil
+}
+
+func validateIndexColumns(t *Table) error {
 	for _, x := range t.Index {
 		if len(x.Cols) == 0 {
 			return fmt.Errorf("schema: %s index %s: %w", t.Name, x.Name, errMissingPrimaryKey)
 		}
-		if err := checkPositions(x.Name, x.Cols); err != nil {
+		if err := checkPositions(t, x.Name, x.Cols); err != nil {
 			return err
 		}
-		if err := checkPositions(x.Name+" sparse", x.Sparse); err != nil {
+		if err := checkPositions(t, x.Name+" sparse", x.Sparse); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// validateKeyColumns checks the sequence, nullability and minimum rules
+// that depend on the column positions already being valid.
+func validateKeyColumns(t *Table) error {
 	if t.Seq && (len(t.PK) != 1 || t.Cols[t.PK[0]].Kind != Int) {
 		return fmt.Errorf("schema: %s: %w", t.Name, errInvalidSequenceKey)
 	}
@@ -460,6 +475,13 @@ func valueKind(v any) (Kind, bool) {
 // Conform converts a value a backend returned to the column's class
 // (TEXT read as bytes and the like); it fails on values it cannot convert.
 func Conform(c Col, v any) (any, error) {
+	v = conformClass(c, v)
+	return v, checkVal(c, v)
+}
+
+// conformClass converts v to the class of column c where a lossless
+// conversion exists and returns it unchanged otherwise.
+func conformClass(c Col, v any) any {
 	switch x := v.(type) {
 	case []byte:
 		if c.Kind == Text {
@@ -474,11 +496,16 @@ func Conform(c Col, v any) (any, error) {
 	case int:
 		v = int64(x)
 	case float64:
-		if c.Kind == Int && x == math.Trunc(x) && x >= -0x1p63 && x < 0x1p63 {
+		if c.Kind == Int && integral(x) {
 			v = int64(x)
 		}
 	}
-	return v, checkVal(c, v)
+	return v
+}
+
+// integral reports whether x is a whole number that fits in an int64.
+func integral(x float64) bool {
+	return x == math.Trunc(x) && x >= -0x1p63 && x < 0x1p63
 }
 
 // IsZero reports NULL, 0, 0.0, "" and an empty blob.

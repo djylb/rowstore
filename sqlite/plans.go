@@ -12,6 +12,7 @@ import (
 
 var (
 	errNotOpen             = errors.New("sqlite: backend not open")
+	errForeignReader       = errors.New("sqlite: reader is not a sqlite transaction")
 	errUnexpectedQueryPlan = errors.New("unexpected query plan")
 )
 

@@ -1,6 +1,30 @@
 package sqlite
 
-import "database/sql"
+import (
+	"database/sql"
+
+	"github.com/djylb/rowstore/schema"
+)
+
+// DriverOKForTest reports whether the SQLite driver is linked.
+const DriverOKForTest = driverOK
+
+// DriverUnavailableErrorForTest returns the error Open reports without a driver.
+func DriverUnavailableErrorForTest() error { return errDriverUnavailable }
+
+// CandidateForTest returns the candidate backend of a new Backend.
+func CandidateForTest(c Config) (*Backend, bool) {
+	b, ok := New(c).Candidate().(*Backend)
+	return b, ok
+}
+
+// TempDirForTest returns the directory held by an open candidate.
+func TempDirForTest(b *Backend) string { return b.tempDir }
+
+// VisitWriteRowsForTest runs the write-range row visitor on rows.
+func VisitWriteRowsForTest(t *schema.Table, rows *sql.Rows, fn func([]any) bool) error {
+	return (&rtx{}).visitWriteRows(t, rows, fn)
+}
 
 // WriterForTest exposes the write connection for fault injection and WAL setup.
 func WriterForTest(b *Backend) *sql.Conn { return b.wc }

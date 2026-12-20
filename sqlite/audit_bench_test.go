@@ -4,6 +4,7 @@ package sqlite_test
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -28,7 +29,12 @@ func auditBenchmarkSQLite(b *testing.B) *sqlite.Backend {
 func BenchmarkAuditSQLiteRead(b *testing.B) {
 	store := auditBenchmarkSQLite(b)
 	key := []any{int64(1)}
-	read := func(r schema.RTx) error { _, err := r.Get(1, key); return err }
+	read := func(r schema.RTx) error {
+		if _, err := r.Get(1, key); err != nil {
+			return fmt.Errorf("get row: %w", err)
+		}
+		return nil
+	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
