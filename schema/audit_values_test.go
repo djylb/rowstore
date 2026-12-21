@@ -23,7 +23,7 @@ func TestAuditConformAlwaysValidatesNormalizedValue(t *testing.T) {
 	}{
 		{"null_not_null", nil, schema.Col{Kind: schema.Int}},
 		{"blob_as_integer", []byte{1}, schema.Col{Kind: schema.Int}},
-		{"integer_as_text", int(1), schema.Col{Kind: schema.Text}},
+		{"integer_as_text", 1, schema.Col{Kind: schema.Text}},
 		{"converted_integer_below_min", float64(0), schema.Col{Kind: schema.Int, Min: &minimum}},
 		{"integer_overflow", math.Exp2(63), schema.Col{Kind: schema.Int}},
 	} {
