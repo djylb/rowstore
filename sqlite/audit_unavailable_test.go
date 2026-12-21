@@ -12,11 +12,11 @@ import (
 )
 
 // Run natively on a driver-less target, or on the host with an overlay
-// selecting driver_none.go's constants. Ordinary supported builds skip it.
+// selecting driver_none.go. Ordinary supported builds skip it.
 func TestAuditUnavailableDriverDoesNotAcquireResources(t *testing.T) {
 	t.Parallel()
 
-	if sqlite.DriverOKForTest {
+	if sqlite.DriverOKForTest() {
 		t.Skip("run with the unavailable-driver overlay or on MIPS")
 	}
 	d := schema.MustBuild(1, []schema.Table{{Name: "meta", PK: []int{0}, Cols: []schema.Col{{Name: "id", Kind: schema.Int}, {Name: "schema", Kind: schema.Int}}}})

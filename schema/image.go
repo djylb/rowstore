@@ -3,7 +3,6 @@ package schema
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -347,18 +346,6 @@ func readImageHeader(r interface {
 func (d *Desc) MetaOf(row []any) Meta {
 	version, _ := row[d.ByName("meta").Col("schema")].(int64)
 	return Meta{Schema: int(version)}
-}
-
-// ExportImage writes an image within one consistent backend read.
-// The descriptor is taken only after the backend has started the read.
-func ExportImage(ctx context.Context, w io.Writer, position PositionFunc, read func(context.Context, func(RTx) error) error, desc func() *Desc) (Meta, error) {
-	var m Meta
-	err := read(ctx, func(r RTx) error {
-		var err error
-		m, err = WriteImage(w, desc(), r, position)
-		return err
-	})
-	return m, err
 }
 
 // WriteImage writes the image of what r reads: every table of d in table

@@ -8,8 +8,8 @@ import (
 	"modernc.org/sqlite"
 )
 
-// driverOK reports whether the SQLite driver is linked on this platform.
-const driverOK = true
+// driverError reports why the SQLite driver is unavailable; it is linked here.
+func driverError() error { return nil }
 
 // sqliteCode returns the extended result code of a driver error, or 0.
 func sqliteCode(err error) int {

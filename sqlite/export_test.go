@@ -7,7 +7,7 @@ import (
 )
 
 // DriverOKForTest reports whether the SQLite driver is linked.
-const DriverOKForTest = driverOK
+func DriverOKForTest() bool { return driverError() == nil }
 
 // DriverUnavailableErrorForTest returns the error Open reports without a driver.
 func DriverUnavailableErrorForTest() error { return errDriverUnavailable }

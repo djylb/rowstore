@@ -185,8 +185,8 @@ func classifyIn(d *schema.Desc, err error) error {
 // Open locks the file, checks it (version, quick_check) and creates the
 // tables of a new database.
 func (b *Backend) Open(ctx context.Context, fsys schema.FS, d *schema.Desc) (schema.Meta, error) {
-	if !driverOK {
-		return schema.Meta{}, errDriverUnavailable
+	if err := driverError(); err != nil {
+		return schema.Meta{}, err
 	}
 	b.life.Lock()
 	defer b.life.Unlock()
@@ -223,9 +223,8 @@ func (b *Backend) checkClosed() error {
 // closes the backend, which releases b.lock.
 func (b *Backend) open(ctx context.Context, fsys schema.FS, d *schema.Desc) (schema.Meta, error) {
 	// The driver is selected by build tags; on MIPS it is absent.
-	//goland:noinspection GoBoolExpressions
-	if !driverOK {
-		return schema.Meta{}, errDriverUnavailable
+	if err := driverError(); err != nil {
+		return schema.Meta{}, err
 	}
 	b.d, b.fs = d, fsys
 	b.maintenance = b.writeSession(context.WithoutCancel(ctx))
