@@ -3,7 +3,7 @@ module github.com/djylb/rowstore/sqlite
 go 1.27
 
 require (
-	github.com/djylb/rowstore v0.0.0-20261225172002-f9dc668bb2eb
+	github.com/djylb/rowstore v0.0.0-20261225172454-d31f2af48683
 	modernc.org/sqlite v1.64.0
 )
 
