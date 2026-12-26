@@ -1,172 +1,126 @@
-# Rowstore
+# rowstore
 
-Rowstore stores typed rows behind a small backend contract. Define tables
-and ordered indexes in `schema`, then use a backend for durable writes,
-consistent reads, image export and import, and whole-store restores.
+**Store typed rows in a few tables with ordered indexes, without writing SQL,
+and keep the choice of the database open.**
 
-| Package | Module | Contents |
-|---|---|---|
-| `schema` | `github.com/djylb/rowstore` | Descriptions, the backend contract, row and image encodings |
-| `memory` | `github.com/djylb/rowstore` | In-memory reference backend for tests and dry runs |
-| `storetest` | `github.com/djylb/rowstore` | Conformance suite for backends |
-| `sqlite` | `github.com/djylb/rowstore/sqlite` | Durable SQLite backend with a pure Go driver |
+Use it when your program
 
-The root module has no dependencies. Only the `sqlite` module pulls in the
-SQLite driver.
+- keeps its settings, users or devices in one local file and wants
+  transactions and lookups by index;
+- should run its tests against memory and its releases against SQLite;
+- must copy, check or replace the whole store while it runs, for example for a
+  backup, a restore or a standby.
+
+It has no query language: you read by primary key or by a range of an index.
+If you need joins, sums or ad-hoc queries, use `database/sql`. There is one
+writer at a time and one process per store, so it does not suit a database that
+several servers share.
+
+What it gives you over SQL statements of your own:
+
+- **One description** in Go for tables, indexes and references. The SQLite
+  schema and statements come from it.
+- **The same rules in every backend.** A test suite, `storetest`, checks a
+  backend against them, also one you write.
+- **Images.** `Export` writes a consistent copy with a checksum while the
+  program works. `Import` replaces everything or nothing.
+- **Definite commits.** After a failed commit you know whether it was undone or
+  must be checked.
+- **No cgo.** The SQLite driver is pure Go and only the `sqlite` module has it.
 
 ```sh
 go get github.com/djylb/rowstore/sqlite
 ```
 
-## Open a database
+Requires Go 1.27. The root module has no dependencies.
 
-Build a descriptor with `schema.Build`. Table IDs follow the order in the
-descriptor. Column and index positions are zero-based, with index 0
-reserved for the primary key.
-
-Names use ASCII letters, digits, and underscores. Index names are unique
-across all tables.
-
-Include a `meta` table with integer columns `id` and `schema`. Use
-`id` as its primary key. When `Open` reports schema 0, initialize row 1
-with the descriptor version.
-
-Pass a `schema.FS` implementation to `Open`. Its `Lock` method should
-provide an exclusive process lock for the database and release it when the
-returned handle closes. If the implementation uses rooted paths, pass the
-SQLite database path and a separate rooted lock name to `sqlite.File`.
+## Example
 
 ```go
-backend := sqlite.File(databasePath, lockName)
-meta, err := backend.Open(ctx, files, desc)
-if err != nil {
-    return err
-}
-defer backend.Close()
+// Table numbers are the positions in the description.
+const (
+	meta = iota
+	users
+)
 
-if meta.Schema == 0 {
-    tx, err := backend.Begin(ctx)
-    if err != nil {
-        return err
-    }
-    defer tx.Rollback()
-    row := []any{int64(1), int64(desc.Schema)}
-    if err := tx.Put(desc.ByName("meta").ID, row); err != nil {
-        return err
-    }
-    if err := tx.Commit(); err != nil {
-        return err
-    }
+func describe() (*schema.Desc, error) {
+	return schema.Build(1, []schema.Table{
+		{Name: "meta", PK: []int{0}, Cols: []schema.Col{
+			{Name: "id", Kind: schema.Int}, {Name: "schema", Kind: schema.Int},
+		}},
+		{Name: "users", PK: []int{0}, Cols: []schema.Col{
+			{Name: "id", Kind: schema.Int}, {Name: "name", Kind: schema.Text},
+		}, Index: []schema.Index{{Name: "users_by_name", Cols: []int{1}, Unique: true}}},
+	})
+}
+
+func put(ctx context.Context, store schema.Backend, table uint16, row ...any) error {
+	tx, err := store.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := tx.Put(table, row); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func open(ctx context.Context, store schema.Backend, files schema.FS) error {
+	desc, err := describe()
+	if err != nil {
+		return err
+	}
+	found, err := store.Open(ctx, files, desc)
+	if err == nil && found.Schema == 0 { // a new store: note its version
+		err = put(ctx, store, meta, int64(1), int64(desc.Schema))
+	}
+	return err
+}
+
+func userNamed(ctx context.Context, store schema.Backend, name string) ([]any, error) {
+	var user []any
+	err := store.Read(ctx, func(tx schema.RTx) error {
+		key := []any{name} // index 1 is the first one after the primary key
+		return tx.Range(users, 1, key, key, false, 1, func(row []any) bool {
+			user = row
+			return true
+		})
+	})
+	return user, err
 }
 ```
 
-The example uses the column order listed above. Supply every column in the
-order used by your descriptor. Use `int64`, `float64`, `string`,
-`[]byte`, or `nil` for row values.
+The store is `sqlite.File("app.db", "")` in the program and `memory.New()` in its
+tests. The rest is the same.
 
-## Upgrade an existing database
+## Packages
 
-Use `sqlite.New` with `Config.Migrations` to supply the SQLite schema
-changes for your application. List steps in ascending target version, with
-one step for each target version after the oldest schema you support, up
-through `desc.Schema`. For example, to upgrade version 1 to 2:
+| You want | Package |
+| --- | --- |
+| to describe tables, or to write a backend | `rowstore/schema` |
+| a durable store in one SQLite file | `rowstore/sqlite` (its own module) |
+| a store in memory for tests and dry runs | `rowstore/memory` |
+| to test a backend of yours | `rowstore/storetest` |
 
-```go
-backend := sqlite.New(sqlite.Config{
-    Path:     databasePath,
-    LockName: lockName,
-    Migrations: []sqlite.Migration{
-        {
-            To: 2,
-            Run: func(ctx context.Context, tx *sql.Tx) error {
-                _, err := tx.ExecContext(ctx,
-                    "ALTER TABLE items ADD COLUMN label TEXT NOT NULL DEFAULT ''")
-                return err
-            },
-        },
-    },
-})
-```
+## Good to know
 
-After `Open`, if `meta.Schema` is positive and less than `desc.Schema`,
-call `backend.Migrate(ctx, meta.Schema, desc.Schema)` before reading or
-writing rows. Each callback uses the supplied transaction for its SQL.
-SQLite checks foreign keys before committing each step. On error, the
-failing step rolls back and any earlier committed steps remain. The
-database copy taken before the upgrade is at `<path>.pre-<from>.db`;
-the newest `sqlite.PreMigrateKeep` copies are retained. Use a lock name
-that mirrors the database name with a `.lock` suffix so the filesystem
-can find the copies.
+- The description needs a `meta` table as above. When `Open` returns schema 0,
+  the store is new: write row 1 with your version.
+- `Open` takes a `schema.FS`, whose `Lock` must keep other processes out. Use
+  your own file lock. `storetest.OSFS` is for tests: its lock file stays behind
+  after a crash.
+- Values are `int64`, `float64`, `string`, `[]byte` or `nil`; an `int` is an
+  error. A row has all columns in the described order.
+- After an error from `Commit` that is not `schema.ErrNotCommitted`, open the
+  store again and look before you repeat the write.
+- To change tables later, raise the version and list the steps in
+  `sqlite.Config.Migrations`. `Migrate` copies the file first.
 
-## Read, write, and copy rows
+See the API reference of
+[schema](https://pkg.go.dev/github.com/djylb/rowstore/schema) and
+[sqlite](https://pkg.go.dev/github.com/djylb/rowstore/sqlite) for the rest.
 
-- Use `Read` for a consistent view. `Get` reads by primary key, and
-  `Range` iterates an ordered index between inclusive key bounds.
-- Use `Begin` for the single writer. Defer `Rollback` while preparing
-  changes. A transaction cannot be reused after `Commit`, `Rollback`, or
-  closing its backend. SQLite invalidates a write transaction and attempts
-  rollback after a statement fails with a disk, memory, or interruption
-  error; inspect that error before starting a new transaction. A successful
-  `Commit` makes the writes durable. An error matching
-  `schema.ErrNotCommitted` confirms rollback. For any other commit error,
-  reopen and inspect the durable state before retrying.
-- Use `Export(ctx, w, position)` to stream a consistent image to an
-  `io.Writer`. `position` is a `schema.PositionFunc` that receives the
-  meta row of the exported read and returns the position bytes, so the
-  position always matches the exported state; use `nil` for an empty
-  position. Use `Import` to atomically replace the contents of
-  a database with an image for the same descriptor. An optional
-  `schema.ImageCheck` receives the header (including `Position`) and
-  meta row before commit.
-- The default image format identifier is `ROWIMG01`. Use `WithImageMagic`
-  if your application defines its own eight-byte identifier. Configure
-  both endpoints with the same identifier. `Desc.AppendImageHeader` and
-  `Desc.ParseImageHeader` use the descriptor's identifier.
+## License
 
-## Restore a whole store
-
-Backends that implement `schema.RestoreBackend` stage a replacement in a
-candidate and install it in one transaction:
-
-```go
-candidate := backend.Candidate()
-if _, err := candidate.Open(ctx, files, desc); err != nil {
-    return err
-}
-defer candidate.Close()
-if err := candidate.Import(ctx, image, nil); err != nil {
-    return err
-}
-err := backend.InstallCandidate(ctx, candidate, func(target, staged schema.RTx) error {
-    // Compare the current and staged meta rows; an error installs nothing.
-    return nil
-})
-```
-
-The SQLite candidate is a database in a private temporary directory that is
-removed when the candidate closes. An error matching `schema.ErrCommitUnknown` from `Import` or
-`InstallCandidate` means the outcome is unknown.
-
-`schema.ColdBackend` works on a stopped store under the backend lock.
-`OfflineRead` reads it without changing its files; SQLite recovers a
-database with a pending journal from a private temporary copy.
-`OpenColdTarget` opens the store, runs a check on its contents, and returns
-`finish`; only its first call acts. Call `InstallCandidate`, then `finish(true)` to keep the result,
-or `finish(false)` to close and remove a store that the call created.
-
-## Test a backend
-
-Run `storetest.Run` with a factory that returns a constructor for one new
-location and the `schema.FS` the backends use. The suite covers locking,
-transactions, ranges, unique and reference constraints, images, and the
-restore interfaces the backend implements. `storetest.OSFS` provides a
-`schema.FS` for operating-system paths.
-
-To check that your descriptor's indexes cover the SQLite statements the
-backend generates, call `CheckPlans` on an open `sqlite.Backend` in a
-test. It reports each key read, write, delete, and index range whose
-query plan scans, builds an automatic index, or sorts. Ranges on unique
-indexes over nullable, non-sparse columns are skipped, since those
-indexes only enforce uniqueness.
-
-Use `go doc` on each package for API details.
+[Apache-2.0](LICENSE)

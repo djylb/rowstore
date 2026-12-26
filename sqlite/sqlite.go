@@ -1,6 +1,5 @@
 // Package sqlite is the SQLite store backend, using a pure Go driver.
-// It is the only importer of the SQLite driver: DDL and statements are
-// generated from the engine's table description.
+// DDL and statements are generated from the table description.
 package sqlite
 
 import (
@@ -44,7 +43,9 @@ type Config struct {
 	// Path is the database file.
 	Path string
 	// LockName is the FS name of the lock; "" = Path + ".lock" (an FS
-	// rooted at the data directory takes relative names only).
+	// rooted at the data directory takes relative names only). Copies made
+	// before a migration are pruned under this name without ".lock", so keep
+	// it parallel to Path.
 	LockName string
 	// Migrations lists the supported upgrade steps in ascending order by To.
 	// An empty list supports opening databases at the current schema.
@@ -52,7 +53,7 @@ type Config struct {
 	ReadConns  int // 0 = 4
 	// CheckCapture keeps TEMP triggers that record every changed key and
 	// fails a commit whose writes differ from them: a cascade the
-	// engine did not write shows up. Tests only.
+	// application did not write shows up. Tests only.
 	CheckCapture bool
 }
 
@@ -649,7 +650,9 @@ type wtx struct {
 	done       bool
 }
 
-// Begin starts BEGIN IMMEDIATE on the write connection.
+// Begin starts BEGIN IMMEDIATE on the write connection. A statement that fails
+// for lack of disk space or memory, on an I/O error or by an interruption ends
+// the transaction: roll it back and look at the error before the next Begin.
 func (b *Backend) Begin(ctx context.Context) (schema.WTx, error) {
 	w, err := b.beginWrite(b.writeSession(ctx))
 	if err != nil {

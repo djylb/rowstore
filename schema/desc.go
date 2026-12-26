@@ -57,7 +57,7 @@ func (k Kind) String() string {
 }
 
 // Col is one column. Ref names the parent table whose id the column holds;
-// deleting the parent deletes the row (the engine writes that cascade, a
+// deleting the parent deletes the row (the application writes that cascade, a
 // backend's foreign key only backs it up). Min, on an integer column, is
 // the lowest value a row may hold (a SQL backend's CHECK backs it up).
 // Display marks a column of a Desired table that is not desired state
@@ -84,7 +84,7 @@ type Index struct {
 }
 
 // Table is one table. Index number 0 is the primary key; i ≥ 1 is
-// Index[i-1]. Seq marks tables whose id the engine issues. Desired marks
+// Index[i-1]. Seq marks tables whose id the application issues. Desired marks
 // desired state: a telemetry transaction may change
 // only its Display columns of existing rows.
 type Table struct {
@@ -133,6 +133,9 @@ func (d *Desc) magic() string {
 // starting with it. Names are ASCII letters, digits and underscores, not
 // starting with a digit; index names are unique across all tables, as
 // in SQL databases.
+//
+// Backends need a table "meta" with the integer columns "id", its primary key,
+// and "schema", the version of the description. Build does not ask for it.
 func Build(schema int, ts []Table) (*Desc, error) {
 	d := &Desc{Schema: schema, Tables: ts, children: map[uint16][]Child{}}
 	if len(ts) >= imageTableLimit {

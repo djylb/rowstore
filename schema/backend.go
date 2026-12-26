@@ -9,6 +9,8 @@ import (
 
 // FS provides the lock and directory operations used by file backends.
 type FS interface {
+	// Lock takes the lock called name for this process alone, until the
+	// returned handle is closed. It fails while another process has it.
 	Lock(name string) (io.Closer, error)
 	Glob(pattern string) ([]string, error)
 	Remove(name string) error
@@ -21,19 +23,19 @@ type Meta struct {
 
 // Backend persists rows. It does no validation,
 // cascades, id issuing, usage merging or change capture: those are the
-// engine's. Write transactions are atomic and durable on Commit; read
+// application's. Write transactions are atomic and durable on Commit; read
 // transactions see one committed state; Range follows index order; Open
 // excludes other processes.
 type Backend interface {
 	// Open takes the exclusive lock, checks integrity and creates the
-	// tables of a new store (Meta.Schema 0). An existing store at an older
-	// schema is left for Migrate.
+	// tables of a new store (Meta.Schema 0). The application then writes the
+	// meta row with id 1 and d.Schema. An existing store at an older schema
+	// is left for Migrate: call it before reading or writing rows.
 	Open(ctx context.Context, fsys FS, d *Desc) (Meta, error)
 	// Load reads the given tables in table order, each in key order, in
 	// one read transaction.
 	Load(ctx context.Context, tables []uint16, fn func(t uint16, row []any) error) error
-	// Begin starts the single write transaction (the engine's writer
-	// goroutine owns it); a second one while it is open is an error, not
+	// Begin starts the single write transaction; a second one while it is open is an error, not
 	// a wait. ctx bounds only Begin and the statements of the
 	// transaction: Commit and Rollback never depend on it,
 	// so a canceled caller always leaves the backend writable.
@@ -146,17 +148,16 @@ type Driver struct {
 	Name string
 }
 
-// Errors a backend wraps so the engine can classify them.
+// Errors a backend wraps so the application can classify them.
 var (
-	// ErrConstraint means a unique index or a reference would be violated
-	// (the engine's validation missed it).
+	// ErrConstraint means a unique index or a reference would be violated.
 	// It wraps ErrNotCommitted on Commit.
 	ErrConstraint = fmt.Errorf("store backend: constraint violated: %w", ErrNotCommitted)
 	// ErrNotCommitted means Commit failed and the transaction is rolled back
 	// (a constraint, a full disk, a busy database): not committed, the
 	// backend writable again.
 	ErrNotCommitted = errors.New("store backend: not committed")
-	// ErrDisk means the medium is full or failing; the engine turns read-only.
+	// ErrDisk means the medium is full or failing.
 	ErrDisk = errors.New("store backend: disk error")
 	// ErrCommitUnknown means a whole-store replacement (Import,
 	// InstallCandidate) reached Commit but its outcome is unknown: reopen
