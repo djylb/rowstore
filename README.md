@@ -43,39 +43,45 @@ const (
 	users
 )
 
-func describe() (*schema.Desc, error) {
-	return schema.Build(1, []schema.Table{
+func tables() []schema.Table {
+	return []schema.Table{
 		{Name: "meta", PK: []int{0}, Cols: []schema.Col{
 			{Name: "id", Kind: schema.Int}, {Name: "schema", Kind: schema.Int},
 		}},
 		{Name: "users", PK: []int{0}, Cols: []schema.Col{
 			{Name: "id", Kind: schema.Int}, {Name: "name", Kind: schema.Text},
 		}, Index: []schema.Index{{Name: "users_by_name", Cols: []int{1}, Unique: true}}},
-	})
+	}
 }
 
 func put(ctx context.Context, store schema.Backend, table uint16, row ...any) error {
 	tx, err := store.Begin(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("begin: %w", err)
 	}
 	defer tx.Rollback()
 	if err := tx.Put(table, row); err != nil {
-		return err
+		return fmt.Errorf("put row: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
 }
 
 func open(ctx context.Context, store schema.Backend, files schema.FS) error {
-	desc, err := describe()
+	desc, err := schema.Build(1, tables()) // version 1 of the tables
 	if err != nil {
-		return err
+		return fmt.Errorf("describe tables: %w", err)
 	}
 	found, err := store.Open(ctx, files, desc)
-	if err == nil && found.Schema == 0 { // a new store: note its version
-		err = put(ctx, store, meta, int64(1), int64(desc.Schema))
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
 	}
-	return err
+	if found.Schema == 0 { // a new store: note its version
+		return put(ctx, store, meta, int64(1), int64(desc.Schema))
+	}
+	return nil
 }
 
 func userNamed(ctx context.Context, store schema.Backend, name string) ([]any, error) {
@@ -87,7 +93,10 @@ func userNamed(ctx context.Context, store schema.Backend, name string) ([]any, e
 			return true
 		})
 	})
-	return user, err
+	if err != nil {
+		return nil, fmt.Errorf("find user %q: %w", name, err)
+	}
+	return user, nil
 }
 ```
 
